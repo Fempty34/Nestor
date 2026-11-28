@@ -61,6 +61,8 @@ The conspect contour is constructed by `build_conspect_graph` (`src/nestor/pipel
 | `compiler_errors` | `list[LatexError]` | Parsed diagnostics passed to Patching |
 | `draft_attempts` / `max_draft_attempts` | `int` | Drafting iteration counter and guard (default `3`) |
 | `patch_attempts` / `max_patch_attempts` | `int` | Patching iteration counter and guard (default `3`) |
+| `human_notes` | `str \| None` | Latest reviewer notes injected during HITL review |
+| `human_overrides` | `Annotated[list[HumanOverrideRecord], operator.add]` | Append-only audit trail of manual overrides injected at checkpoints |
 | `error_message` | `str \| None` | Terminal diagnostic when compilation fails after budget exhaustion |
 | `execution_trace` | `Annotated[list[str], operator.add]` | Ordered node execution trace for observability and testing |
 
@@ -127,7 +129,7 @@ All external dependencies and delivery channels sit outside the core contours:
 
 The core pipeline (`nestor.domain`, `nestor.ports`, `nestor.pipeline`, `nestor.core`) has **zero** runtime or import dependencies on any web framework. Inbound channels act strictly as optional driving adapters:
 
-- **Web HTTP & WebSocket Adapter (`src/nestor/adapters/inbound/web/`):** Optional FastAPI delivery layer packaged under `[project.optional-dependencies].web` (`pip install nestor[web]`). Provides `create_app`, `NESTOR_WEB_*` `pydantic-settings` configuration, structured `request_id` logging, `CORS` + `RequestIdMiddleware`, the `/health` probe, and the `/ws/sessions/{session_id}` WebSocket stream (`EventBroadcaster` implementing `PipelineEventObserver` to translate LangGraph `astream(stream_mode="updates")` node updates, compiler logs, and live `draft_tex` snapshots). See [ADR-001](../decisions/001-optional-web-adapter.md).
+- **Web HTTP & WebSocket Adapter (`src/nestor/adapters/inbound/web/`):** Optional FastAPI delivery layer packaged under `[project.optional-dependencies].web` (`pip install nestor[web]`). Provides `create_app`, `NESTOR_WEB_*` `pydantic-settings` configuration, structured `request_id` logging, `CORS` + `RequestIdMiddleware`, `/health` probe, `/sessions` + `/sessions/{session_id}` + `POST /sessions/{session_id}/overrides` HITL inspection and state-injection endpoints, and the `/ws/sessions/{session_id}` WebSocket stream (`EventBroadcaster` implementing `PipelineEventObserver` to translate LangGraph `astream(stream_mode="updates")` node updates, compiler logs, and live `draft_tex` snapshots). See [ADR-001](../decisions/001-optional-web-adapter.md).
 - **CLI Adapter (`src/nestor/adapters/inbound/cli/`):** Headless command-line entrypoint for local and batch runs without HTTP dependencies.
 
 Because `build_conspect_graph` accepts per-role `LlmClient` ports (`llm_client`, `critic_llm_client`, `patcher_llm_client`) and `tex_compiler`, `tests/e2e/test_conspect_pipeline.py` exercises the real prompt builders, output normalizers, Pydantic validation, LangGraph routing functions, and `MemorySaver` checkpointer completely offline across green-path, Critic rejection, compiler recovery, combined recovery, and budget-exhaustion scenarios.
@@ -163,7 +165,7 @@ stateDiagram-v2
 
 - **Coroutine-Safe Session State (`SessionManager`):** Stores immutable `TaskSession` snapshots protected by an `asyncio.Lock`, validates every transition against `VALID_SESSION_TRANSITIONS`, and records an append-only `state_history` (`SessionStateEvent`).
 - **Non-Blocking Dispatch (`PipelineOrchestrator.dispatch`):** Registers a `PENDING` session, launches background `asyncio.Task` execution gated by an optional `max_concurrent_tasks` semaphore, and exposes `wait_for_session` (using `asyncio.shield`), `pause_session`, `resume_session`, `cancel_session`, and `shutdown`.
-- **Configurable HITL Checkpoints (`HitlPolicy`):** Supports optional pauses after preprocessing, on low-confidence DTC blocks, on unresolved Critic feedback, before completion, or automatically when an injected LangGraph checkpointer pauses on an interrupt.
+- **Configurable HITL Checkpoints (`HitlPolicy` & LangGraph Interrupts):** Supports compile-time and per-policy `interrupt_before` / `interrupt_after` points (including `pause_before_compile_on_ambiguous_math` for low-confidence math blocks), post-preprocessing/post-loop review triggers, checkpoint inspection via `get_checkpoint_inspection` (`AmbiguousMathSection`), and graph resumption with validated state injection (`aupdate_state` for `draft_tex`, `DTCBlockOverride`, `critique` overrides with `as_node` re-routing, and `HumanOverrideRecord` audit logging).
 
 ---
 

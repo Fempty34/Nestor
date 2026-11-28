@@ -3,27 +3,38 @@
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph.state import CompiledStateGraph
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from nestor.domain.contracts.dtc import CourseMetadata, LectureDTC
 from nestor.pipeline.conspect.graph import (
     DEFAULT_MAX_DRAFT_ATTEMPTS,
     DEFAULT_MAX_PATCH_ATTEMPTS,
+    NODE_COMPILER,
+    NODE_CRITIC,
+    NODE_DRAFTING,
+    InterruptTarget,
     build_conspect_graph,
     compile_tex_node,
+    normalize_interrupt_points,
 )
 from nestor.pipeline.conspect.nodes.drafting import LOW_CONFIDENCE_THRESHOLD
 from nestor.pipeline.conspect.state import (
+    INJECTABLE_STATE_KEYS,
+    AmbiguousMathSection,
     ConspectState,
     ConspectStatus,
     CritiqueReport,
+    DTCBlockOverride,
+    HumanOverrideRecord,
+    apply_block_overrides,
     create_initial_conspect_state,
+    extract_ambiguous_math_sections,
 )
 from nestor.pipeline.events import PipelineEventObserver
 from nestor.pipeline.preprocessing import LecturePreprocessor
@@ -40,7 +51,9 @@ from nestor.ports.llm import LlmClient
 
 logger = logging.getLogger(__name__)
 
-_ADDITIVE_STATE_KEYS: frozenset[str] = frozenset({"execution_trace", "critique_history"})
+_ADDITIVE_STATE_KEYS: frozenset[str] = frozenset(
+    {"execution_trace", "critique_history", "human_overrides"}
+)
 
 
 class HitlPolicy(BaseModel):
@@ -56,6 +69,13 @@ class HitlPolicy(BaseModel):
         default=False,
         description="Pause in HITL_PAUSE when any DTC block confidence falls below threshold.",
     )
+    pause_before_compile_on_ambiguous_math: bool = Field(
+        default=False,
+        description=(
+            "Attach a runtime interrupt_before=['compiler'] checkpoint when ambiguous "
+            "or low-confidence math sections are detected."
+        ),
+    )
     confidence_threshold: float = Field(
         default=LOW_CONFIDENCE_THRESHOLD,
         ge=0.0,
@@ -70,6 +90,37 @@ class HitlPolicy(BaseModel):
         default=False,
         description="Always pause in HITL_PAUSE after compilation for final human sign-off.",
     )
+    interrupt_before: tuple[str, ...] = Field(
+        default=(),
+        description="Optional per-session LangGraph interrupt_before node names.",
+    )
+    interrupt_after: tuple[str, ...] = Field(
+        default=(),
+        description="Optional per-session LangGraph interrupt_after node names.",
+    )
+
+    @model_validator(mode="after")
+    def validate_interrupt_nodes(self) -> "HitlPolicy":
+        """Validate and deduplicate configured LangGraph interrupt node names."""
+        normalized_before = normalize_interrupt_points(
+            self.interrupt_before or None,
+            param_name="interrupt_before",
+        )
+        normalized_after = normalize_interrupt_points(
+            self.interrupt_after or None,
+            param_name="interrupt_after",
+        )
+        object.__setattr__(
+            self,
+            "interrupt_before",
+            tuple(normalized_before) if isinstance(normalized_before, list) else (),
+        )
+        object.__setattr__(
+            self,
+            "interrupt_after",
+            tuple(normalized_after) if isinstance(normalized_after, list) else (),
+        )
+        return self
 
     def evaluate_post_agent_loop(
         self,
@@ -91,6 +142,23 @@ class HitlPolicy(BaseModel):
         return None
 
 
+class CheckpointInspection(BaseModel):
+    """Structured inspection snapshot of a session and its LangGraph checkpoint."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    session: TaskSession
+    pending_nodes: tuple[str, ...] = ()
+    is_interrupted: bool = False
+    ambiguous_sections: list[AmbiguousMathSection] = Field(default_factory=list)
+    draft_tex: str | None = None
+    critique: CritiqueReport | None = None
+    draft_attempts: int | None = None
+    patch_attempts: int | None = None
+    human_notes: str | None = None
+    human_overrides: list[HumanOverrideRecord] = Field(default_factory=list)
+
+
 class PipelineOrchestrator:
     """Async orchestration service managing full pipeline dispatch and session lifecycles."""
 
@@ -106,16 +174,26 @@ class PipelineOrchestrator:
         patcher_llm_client: LlmClient | None = None,
         tex_compiler: TexCompiler | None = None,
         checkpointer: BaseCheckpointSaver[Any] | None = None,
+        interrupt_before: InterruptTarget = None,
+        interrupt_after: InterruptTarget = None,
         default_hitl_policy: HitlPolicy | None = None,
         max_concurrent_tasks: int | None = None,
         event_observer: PipelineEventObserver | None = None,
     ) -> None:
         if conspect_graph is not None and any(
             arg is not None
-            for arg in (llm_client, critic_llm_client, patcher_llm_client, checkpointer)
+            for arg in (
+                llm_client,
+                critic_llm_client,
+                patcher_llm_client,
+                checkpointer,
+                interrupt_before,
+                interrupt_after,
+            )
         ):
             msg = (
-                "Pass either 'conspect_graph' or LLM/checkpointer construction arguments, not both."
+                "Pass either 'conspect_graph' or LLM/checkpointer/interrupt construction "
+                "arguments, not both."
             )
             raise ValueError(msg)
 
@@ -137,8 +215,11 @@ class PipelineOrchestrator:
             tex_compiler=tex_compiler,
             checkpointer=checkpointer,
             use_memory_checkpointer=checkpointer is None,
+            interrupt_before=interrupt_before,
+            interrupt_after=interrupt_after,
         )
         self._tasks: dict[str, asyncio.Task[TaskSession]] = {}
+        self._policies: dict[str, HitlPolicy] = {}
         self._observers: list[PipelineEventObserver] = []
         if event_observer is not None:
             self._observers.append(event_observer)
@@ -177,6 +258,7 @@ class PipelineOrchestrator:
         self._validate_budgets(max_draft_attempts, max_patch_attempts)
         resolved_video_path = Path(video_path)
         resolved_policy = hitl_policy or self._default_hitl_policy
+        self._validate_policy_for_graph(resolved_policy)
 
         session = await self.session_manager.create_session(
             session_id=session_id,
@@ -184,6 +266,7 @@ class PipelineOrchestrator:
             video_path=resolved_video_path,
             course_metadata=course_metadata,
         )
+        self._policies[session.session_id] = resolved_policy
         await self._notify_session_transition(session)
 
         self._spawn_task(
@@ -213,6 +296,7 @@ class PipelineOrchestrator:
         """Create a PENDING session from a pre-built ``LectureDTC`` and dispatch the agent loop."""
         self._validate_budgets(max_draft_attempts, max_patch_attempts)
         resolved_policy = hitl_policy or self._default_hitl_policy
+        self._validate_policy_for_graph(resolved_policy)
 
         session = await self.session_manager.create_session(
             session_id=session_id,
@@ -220,6 +304,7 @@ class PipelineOrchestrator:
             course_metadata=lecture.course_metadata,
             lecture=lecture,
         )
+        self._policies[session.session_id] = resolved_policy
         await self._notify_session_transition(session)
 
         self._spawn_task(
@@ -300,6 +385,113 @@ class PipelineOrchestrator:
             hitl_reason=reason,
         )
 
+    async def get_checkpoint_inspection(self, session_id: str) -> CheckpointInspection:
+        """Inspect current session state, pending LangGraph nodes, and ambiguous math blocks."""
+        session = await self.session_manager.get_session(session_id)
+        policy = self._policies.get(session_id, self._default_hitl_policy)
+        config = self._build_graph_config(session.thread_id)
+        snapshot = await self._get_graph_snapshot(config)
+
+        pending_nodes = tuple(snapshot.next) if snapshot is not None and snapshot.next else ()
+        values: Mapping[str, Any] = (
+            snapshot.values if snapshot is not None and isinstance(snapshot.values, Mapping) else {}
+        )
+
+        lecture = values.get("lecture") or session.lecture
+        critique = values.get("critique") if "critique" in values else session.critique
+        ambiguous_sections = (
+            extract_ambiguous_math_sections(
+                lecture,
+                critique,
+                confidence_threshold=policy.confidence_threshold,
+            )
+            if isinstance(lecture, LectureDTC)
+            else []
+        )
+
+        raw_overrides = values.get("human_overrides")
+        human_overrides = (
+            [item for item in raw_overrides if isinstance(item, HumanOverrideRecord)]
+            if isinstance(raw_overrides, list)
+            else []
+        )
+
+        return CheckpointInspection(
+            session=session,
+            pending_nodes=pending_nodes,
+            is_interrupted=bool(pending_nodes),
+            ambiguous_sections=ambiguous_sections,
+            draft_tex=values.get("draft_tex") if "draft_tex" in values else session.draft_tex,
+            critique=critique,
+            draft_attempts=values.get("draft_attempts"),
+            patch_attempts=values.get("patch_attempts"),
+            human_notes=values.get("human_notes")
+            if "human_notes" in values
+            else session.human_notes,
+            human_overrides=human_overrides,
+        )
+
+    async def inject_overrides(
+        self,
+        session_id: str,
+        *,
+        edited_tex: str | None = None,
+        block_overrides: Sequence[DTCBlockOverride] | None = None,
+        approve_critique: bool = False,
+        critique_override: CritiqueReport | None = None,
+        human_notes: str | None = None,
+        state_updates: Mapping[str, Any] | None = None,
+        as_node: str | None = None,
+        reason: str | None = None,
+    ) -> TaskSession:
+        """Stage user overrides and state edits into a ``HITL_PAUSE`` session without resuming."""
+        self._ensure_not_running(session_id)
+        session = await self.session_manager.get_session(session_id)
+        if session.status != SessionStatus.HITL_PAUSE:
+            raise InvalidStateTransitionError(session_id, session.status, SessionStatus.HITL_PAUSE)
+
+        config = self._build_graph_config(session.thread_id)
+        pending_nodes = await self._get_pending_graph_nodes(config)
+        updated_lecture, injected_state, resolved_as_node = self._prepare_state_injection(
+            lecture=session.lecture,
+            pending_nodes=pending_nodes,
+            approved=True,
+            edited_tex=edited_tex,
+            block_overrides=block_overrides,
+            approve_critique=approve_critique,
+            critique_override=critique_override,
+            human_notes=human_notes,
+            state_updates=state_updates,
+            as_node=as_node,
+            reason=reason,
+        )
+
+        updated_pending = list(pending_nodes)
+        if pending_nodes and injected_state:
+            await self._conspect_graph.aupdate_state(
+                config,
+                injected_state,
+                as_node=resolved_as_node,
+            )
+            updated_pending = list(await self._get_pending_graph_nodes(config))
+
+        if injected_state:
+            await self._notify_graph_node_update(
+                session_id=session_id,
+                thread_id=session.thread_id,
+                node_name="hitl_override",
+                state_update=injected_state,
+            )
+
+        return await self.session_manager.update_hitl_artifacts(
+            session_id,
+            lecture=updated_lecture if updated_lecture is not session.lecture else _UNSET,
+            draft_tex=injected_state.get("draft_tex", _UNSET),
+            critique=injected_state.get("critique", _UNSET),
+            human_notes=injected_state.get("human_notes", _UNSET),
+            pending_nodes=updated_pending if pending_nodes else _UNSET,
+        )
+
     async def resume_session(
         self,
         session_id: str,
@@ -310,12 +502,18 @@ class PipelineOrchestrator:
         reason: str | None = None,
         max_draft_attempts: int = DEFAULT_MAX_DRAFT_ATTEMPTS,
         max_patch_attempts: int = DEFAULT_MAX_PATCH_ATTEMPTS,
+        block_overrides: Sequence[DTCBlockOverride] | None = None,
+        approve_critique: bool = False,
+        critique_override: CritiqueReport | None = None,
+        human_notes: str | None = None,
+        state_updates: Mapping[str, Any] | None = None,
+        as_node: str | None = None,
     ) -> TaskSession:
         """Resume a session paused in ``SessionStatus.HITL_PAUSE``.
 
         Supports rejecting the draft (-> ``FAILED``), approving an existing compiled PDF
         (-> ``COMPLETED``), resuming a post-preprocessing pause or interrupted LangGraph
-        thread (-> ``AGENT_LOOP``), and recompiling human-edited LaTeX source.
+        thread with state injection (-> ``AGENT_LOOP``), and recompiling human-edited LaTeX.
         """
         self._validate_budgets(max_draft_attempts, max_patch_attempts)
         self._ensure_not_running(session_id)
@@ -331,15 +529,31 @@ class PipelineOrchestrator:
                 session_id,
                 SessionStatus.FAILED,
                 reason=rejection_reason,
+                human_notes=human_notes if human_notes is not None else _UNSET,
                 error_message=rejection_reason,
             )
 
         config = self._build_graph_config(session.thread_id)
         pending_nodes = await self._get_pending_graph_nodes(config)
+        policy = self._policies.get(session_id, self._default_hitl_policy)
+
+        updated_lecture, injected_state, resolved_as_node = self._prepare_state_injection(
+            lecture=session.lecture,
+            pending_nodes=pending_nodes,
+            approved=approved,
+            edited_tex=edited_tex,
+            block_overrides=block_overrides,
+            approve_critique=approve_critique,
+            critique_override=critique_override,
+            human_notes=human_notes,
+            state_updates=state_updates,
+            as_node=as_node,
+            reason=reason,
+        )
 
         # Case 1: Paused right after preprocessing before entering the conspect graph.
         if session.conspect_status is None and session.draft_tex is None and not pending_nodes:
-            if session.lecture is None:
+            if updated_lecture is None:
                 msg = f"Session '{session_id}' has no LectureDTC payload to resume."
                 return await self._transition(
                     session_id,
@@ -352,22 +566,29 @@ class PipelineOrchestrator:
                 session_id,
                 SessionStatus.AGENT_LOOP,
                 reason=reason or "Resuming conspect agent loop after preprocessing review",
+                lecture=updated_lecture,
+                human_notes=injected_state.get("human_notes", _UNSET),
             )
+            initial_state = create_initial_conspect_state(
+                updated_lecture,
+                max_draft_attempts=max_draft_attempts,
+                max_patch_attempts=max_patch_attempts,
+            )
+            for key, value in injected_state.items():
+                if key != "lecture":
+                    initial_state[key] = value  # type: ignore[literal-required]
+
             return await self._run_conspect_stage(
                 session_id=session_id,
                 thread_id=session.thread_id,
-                lecture=session.lecture,
-                policy=HitlPolicy(),
-                graph_input=create_initial_conspect_state(
-                    session.lecture,
-                    max_draft_attempts=max_draft_attempts,
-                    max_patch_attempts=max_patch_attempts,
-                ),
+                lecture=updated_lecture,
+                policy=policy,
+                graph_input=initial_state,
             )
 
         # Case 2: LangGraph paused mid-execution on a checkpointer interrupt.
         if pending_nodes:
-            if session.lecture is None:
+            if updated_lecture is None:
                 msg = f"Session '{session_id}' has no LectureDTC payload to resume."
                 return await self._transition(
                     session_id,
@@ -376,20 +597,34 @@ class PipelineOrchestrator:
                     error_message=msg,
                 )
 
+            effective_tex = injected_state.get("draft_tex", session.draft_tex)
             await self._transition(
                 session_id,
                 SessionStatus.AGENT_LOOP,
                 reason=reason or "Resuming interrupted conspect graph",
-                draft_tex=edited_tex if edited_tex is not None else session.draft_tex,
+                lecture=updated_lecture,
+                draft_tex=effective_tex,
+                critique=injected_state.get("critique", _UNSET),
+                human_notes=injected_state.get("human_notes", _UNSET),
             )
-            if edited_tex is not None:
-                await self._conspect_graph.aupdate_state(config, {"draft_tex": edited_tex})
+            if injected_state:
+                await self._conspect_graph.aupdate_state(
+                    config,
+                    injected_state,
+                    as_node=resolved_as_node,
+                )
+                await self._notify_graph_node_update(
+                    session_id=session_id,
+                    thread_id=session.thread_id,
+                    node_name="hitl_override",
+                    state_update=injected_state,
+                )
 
             return await self._run_conspect_stage(
                 session_id=session_id,
                 thread_id=session.thread_id,
-                lecture=session.lecture,
-                policy=HitlPolicy(),
+                lecture=updated_lecture,
+                policy=policy,
                 graph_input=None,
             )
 
@@ -400,12 +635,14 @@ class PipelineOrchestrator:
                 session_id,
                 SessionStatus.AGENT_LOOP,
                 reason=reason or "Recompiling LaTeX after Human-in-the-Loop review",
+                lecture=updated_lecture if updated_lecture is not None else _UNSET,
                 draft_tex=tex_to_compile,
+                human_notes=injected_state.get("human_notes", _UNSET),
             )
             return await self._compile_edited_tex(
                 session_id=session_id,
                 thread_id=session.thread_id,
-                lecture=session.lecture,
+                lecture=updated_lecture,
                 draft_tex=tex_to_compile,
                 existing_trace=session.execution_trace,
             )
@@ -416,6 +653,8 @@ class PipelineOrchestrator:
                 session_id,
                 SessionStatus.COMPLETED,
                 reason=reason or "Approved during Human-in-the-Loop review",
+                lecture=updated_lecture if updated_lecture is not None else _UNSET,
+                human_notes=injected_state.get("human_notes", _UNSET),
             )
 
         return await self._transition(
@@ -621,11 +860,18 @@ class PipelineOrchestrator:
         graph_input: ConspectState | None,
     ) -> TaskSession:
         config = self._build_graph_config(thread_id)
+        runtime_before, runtime_after = (
+            self._resolve_runtime_interrupts(policy, lecture)
+            if graph_input is not None
+            else (None, None)
+        )
         final_state = await self._execute_graph_streaming(
             session_id=session_id,
             thread_id=thread_id,
             graph_input=graph_input,
             config=config,
+            interrupt_before=runtime_before,
+            interrupt_after=runtime_after,
         )
         pending_nodes = await self._get_pending_graph_nodes(config)
         artifacts = self._extract_graph_artifacts(final_state)
@@ -637,6 +883,7 @@ class PipelineOrchestrator:
                 SessionStatus.HITL_PAUSE,
                 reason=pause_reason,
                 hitl_reason=pause_reason,
+                pending_nodes=list(pending_nodes),
                 **artifacts,
             )
 
@@ -655,7 +902,11 @@ class PipelineOrchestrator:
                 **artifacts,
             )
 
-        hitl_reason = policy.evaluate_post_agent_loop(lecture, artifacts["critique"])
+        effective_lecture = final_state.get("lecture")
+        lecture_for_policy = (
+            effective_lecture if isinstance(effective_lecture, LectureDTC) else lecture
+        )
+        hitl_reason = policy.evaluate_post_agent_loop(lecture_for_policy, artifacts["critique"])
         if hitl_reason is not None:
             return await self._transition(
                 session_id,
@@ -768,6 +1019,8 @@ class PipelineOrchestrator:
         critique: CritiqueReport | None = _UNSET,
         compiler_errors: list[LatexError] | None = _UNSET,
         execution_trace: list[str] | None = _UNSET,
+        pending_nodes: list[str] | None = _UNSET,
+        human_notes: str | None = _UNSET,
         hitl_reason: str | None = _UNSET,
         error_message: str | None = _UNSET,
     ) -> TaskSession:
@@ -783,6 +1036,8 @@ class PipelineOrchestrator:
             critique=critique,
             compiler_errors=compiler_errors,
             execution_trace=execution_trace,
+            pending_nodes=pending_nodes,
+            human_notes=human_notes,
             hitl_reason=hitl_reason,
             error_message=error_message,
         )
@@ -796,15 +1051,24 @@ class PipelineOrchestrator:
         thread_id: str,
         graph_input: ConspectState | None,
         config: dict[str, Any],
+        interrupt_before: list[str] | None = None,
+        interrupt_after: list[str] | None = None,
     ) -> Mapping[str, Any]:
         if not hasattr(self._conspect_graph, "astream"):
-            return await self._conspect_graph.ainvoke(graph_input, config=config)
+            return await self._conspect_graph.ainvoke(
+                graph_input,
+                config=config,
+                interrupt_before=interrupt_before,
+                interrupt_after=interrupt_after,
+            )
 
         accumulated_state: dict[str, Any] = dict(graph_input) if graph_input is not None else {}
         async for chunk in self._conspect_graph.astream(
             graph_input,
             config=config,
             stream_mode="updates",
+            interrupt_before=interrupt_before,
+            interrupt_after=interrupt_after,
         ):
             if not isinstance(chunk, Mapping):
                 continue
@@ -819,13 +1083,9 @@ class PipelineOrchestrator:
                     state_update=node_update,
                 )
 
-        if getattr(self._conspect_graph, "checkpointer", None) is not None:
-            try:
-                snapshot = await self._conspect_graph.aget_state(config)  # type: ignore[arg-type]
-            except Exception:
-                snapshot = None
-            if snapshot is not None and isinstance(snapshot.values, Mapping):
-                return dict(snapshot.values)
+        snapshot = await self._get_graph_snapshot(config)
+        if snapshot is not None and isinstance(snapshot.values, Mapping):
+            return dict(snapshot.values)
 
         return accumulated_state
 
@@ -878,16 +1138,167 @@ class PipelineOrchestrator:
             else:
                 target[key] = value
 
-    async def _get_pending_graph_nodes(self, config: dict[str, Any]) -> tuple[str, ...]:
+    async def _get_graph_snapshot(self, config: dict[str, Any]) -> Any:
         if getattr(self._conspect_graph, "checkpointer", None) is None:
-            return ()
+            return None
         try:
-            snapshot = await self._conspect_graph.aget_state(config)  # type: ignore[arg-type]
+            return await self._conspect_graph.aget_state(config)  # type: ignore[arg-type]
         except Exception:
-            return ()
+            return None
+
+    async def _get_pending_graph_nodes(self, config: dict[str, Any]) -> tuple[str, ...]:
+        snapshot = await self._get_graph_snapshot(config)
         if snapshot is None or not snapshot.next:
             return ()
         return tuple(snapshot.next)
+
+    def _validate_policy_for_graph(self, policy: HitlPolicy) -> None:
+        wants_interrupts = bool(
+            policy.interrupt_before
+            or policy.interrupt_after
+            or policy.pause_before_compile_on_ambiguous_math
+        )
+        if wants_interrupts and getattr(self._conspect_graph, "checkpointer", None) is None:
+            msg = "HitlPolicy interrupt checkpoints require a checkpointer on the conspect graph."
+            raise ValueError(msg)
+
+    def _resolve_runtime_interrupts(
+        self,
+        policy: HitlPolicy,
+        lecture: LectureDTC,
+    ) -> tuple[Any, Any]:
+        policy_before = list(policy.interrupt_before)
+        if (
+            policy.pause_before_compile_on_ambiguous_math
+            and NODE_COMPILER not in policy_before
+            and extract_ambiguous_math_sections(
+                lecture,
+                confidence_threshold=policy.confidence_threshold,
+            )
+        ):
+            policy_before.append(NODE_COMPILER)
+
+        compile_before = getattr(self._conspect_graph, "interrupt_before_nodes", None)
+        if not policy_before:
+            runtime_before: Any = None
+        elif compile_before == "*":
+            runtime_before = "*"
+        else:
+            merged_before = list(compile_before or ())
+            for node_name in policy_before:
+                if node_name not in merged_before:
+                    merged_before.append(node_name)
+            runtime_before = merged_before
+
+        compile_after = getattr(self._conspect_graph, "interrupt_after_nodes", None)
+        if not policy.interrupt_after:
+            runtime_after: Any = None
+        elif compile_after == "*":
+            runtime_after = "*"
+        else:
+            merged_after = list(compile_after or ())
+            for node_name in policy.interrupt_after:
+                if node_name not in merged_after:
+                    merged_after.append(node_name)
+            runtime_after = merged_after
+
+        return runtime_before, runtime_after
+
+    def _prepare_state_injection(
+        self,
+        *,
+        lecture: LectureDTC | None,
+        pending_nodes: tuple[str, ...],
+        approved: bool,
+        edited_tex: str | None,
+        block_overrides: Sequence[DTCBlockOverride] | None,
+        approve_critique: bool,
+        critique_override: CritiqueReport | None,
+        human_notes: str | None,
+        state_updates: Mapping[str, Any] | None,
+        as_node: str | None,
+        reason: str | None,
+    ) -> tuple[LectureDTC | None, dict[str, Any], str | None]:
+        if approve_critique and critique_override is not None:
+            msg = "Pass either 'approve_critique=True' or 'critique_override', not both."
+            raise ValueError(msg)
+
+        graph_nodes = getattr(self._conspect_graph, "nodes", None)
+        if as_node is not None and isinstance(graph_nodes, Mapping) and as_node not in graph_nodes:
+            msg = f"Unknown graph node '{as_node}' specified for 'as_node'."
+            raise ValueError(msg)
+
+        injected: dict[str, Any] = {}
+        if state_updates:
+            invalid_keys = sorted(set(state_updates.keys()) - INJECTABLE_STATE_KEYS)
+            if invalid_keys:
+                msg = f"Unsupported state_updates key(s): {', '.join(invalid_keys)}."
+                raise ValueError(msg)
+            injected.update(state_updates)
+
+        updated_lecture = lecture
+        overridden_indices: list[int] = []
+        if block_overrides:
+            if updated_lecture is None:
+                msg = "Cannot apply block_overrides without a LectureDTC on the session."
+                raise ValueError(msg)
+            updated_lecture = apply_block_overrides(updated_lecture, block_overrides)
+            overridden_indices = sorted(item.block_index for item in block_overrides)
+            injected["lecture"] = updated_lecture
+
+        if edited_tex is not None:
+            injected["draft_tex"] = edited_tex
+
+        critique_overridden = False
+        resolved_critique: CritiqueReport | None = None
+        if approve_critique:
+            resolved_critique = CritiqueReport(
+                accepted=True,
+                summary=reason or "Approved via manual human override.",
+                issues=[],
+            )
+            injected["critique"] = resolved_critique
+            critique_overridden = True
+        elif critique_override is not None:
+            resolved_critique = critique_override
+            injected["critique"] = resolved_critique
+            critique_overridden = True
+
+        if human_notes is not None:
+            injected["human_notes"] = human_notes
+
+        resolved_as_node = as_node
+        if (
+            resolved_as_node is None
+            and resolved_critique is not None
+            and resolved_critique.accepted
+            and pending_nodes == (NODE_DRAFTING,)
+            and isinstance(graph_nodes, Mapping)
+            and NODE_CRITIC in graph_nodes
+        ):
+            resolved_as_node = NODE_CRITIC
+
+        if (
+            edited_tex is not None
+            or overridden_indices
+            or critique_overridden
+            or human_notes is not None
+            or bool(state_updates)
+        ):
+            record = HumanOverrideRecord(
+                approved=approved,
+                edited_tex_applied=edited_tex is not None,
+                block_indices_overridden=overridden_indices,
+                critique_overridden=critique_overridden,
+                comment=human_notes or reason,
+            )
+            existing_records = injected.get("human_overrides")
+            if isinstance(existing_records, list):
+                injected["human_overrides"] = [*existing_records, record]
+            else:
+                injected["human_overrides"] = [record]
+
+        return updated_lecture, injected, resolved_as_node
 
     @staticmethod
     def _build_graph_config(thread_id: str) -> dict[str, Any]:
@@ -913,5 +1324,6 @@ class PipelineOrchestrator:
             "critique": final_state.get("critique"),
             "compiler_errors": compiler_errors,
             "execution_trace": execution_trace,
+            "human_notes": final_state.get("human_notes"),
             "error_message": final_state.get("error_message"),
         }

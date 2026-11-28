@@ -663,3 +663,109 @@ class TestCompileTexNode:
         )
         assert ok_update["status"] == ConspectStatus.COMPLETED
         assert ok_update["pdf_bytes"] == b"%PDF-1.4\n%%EOF"
+
+
+class TestConspectGraphInterrupts:
+    """Tests for compile-time interrupt_before / interrupt_after and state injection."""
+
+    def test_interrupt_points_require_checkpointer_and_valid_node_names(self) -> None:
+        """build_conspect_graph rejects interrupts without checkpointer or unknown nodes."""
+        with pytest.raises(ValueError, match="requires a checkpointer"):
+            build_conspect_graph(interrupt_before=[NODE_COMPILER])
+
+        with pytest.raises(ValueError, match="Invalid 'interrupt_before'"):
+            build_conspect_graph(
+                use_memory_checkpointer=True,
+                interrupt_before=["nonexistent_node"],
+            )
+
+        with pytest.raises(ValueError, match="bare string"):
+            build_conspect_graph(
+                use_memory_checkpointer=True,
+                interrupt_after=NODE_CRITIC,  # type: ignore[arg-type]
+            )
+
+    @pytest.mark.asyncio
+    async def test_interrupt_before_compiler_pauses_injects_tex_and_resumes(
+        self, synthetic_lecture: LectureDTC
+    ) -> None:
+        """interrupt_before=[NODE_COMPILER] pauses, accepts injected draft_tex, and compiles."""
+        fake_compiler = FakeTexCompiler()
+        graph = build_conspect_graph(
+            tex_compiler=fake_compiler,
+            use_memory_checkpointer=True,
+            interrupt_before=[NODE_COMPILER],
+        )
+        config = {"configurable": {"thread_id": "interrupt-before-compiler-1"}}
+
+        paused = await graph.ainvoke(
+            create_initial_conspect_state(synthetic_lecture), config=config
+        )
+        snapshot = await graph.aget_state(config)
+
+        assert snapshot.next == (NODE_COMPILER,)
+        assert paused["execution_trace"] == [NODE_DRAFTING, NODE_CRITIC]
+        assert fake_compiler.call_count == 0
+
+        injected_tex = "\\documentclass{article}\n\\begin{document}\nInjected Math\n\\end{document}"
+        await graph.aupdate_state(config, {"draft_tex": injected_tex})
+
+        resumed = await graph.ainvoke(None, config=config)
+        assert resumed["status"] == ConspectStatus.COMPLETED
+        assert resumed["draft_tex"] == injected_tex
+        assert resumed["pdf_bytes"] == MINIMAL_VALID_PDF_BYTES
+        assert resumed["execution_trace"] == [NODE_DRAFTING, NODE_CRITIC, NODE_COMPILER]
+        assert fake_compiler.call_count == 1
+        assert fake_compiler.last_call is not None
+        assert fake_compiler.last_call.source == injected_tex
+
+    @pytest.mark.asyncio
+    async def test_interrupt_after_critic_allows_override_as_critic_node(
+        self, synthetic_lecture: LectureDTC
+    ) -> None:
+        """interrupt_after=[NODE_CRITIC] allows human critique override via as_node=NODE_CRITIC."""
+
+        async def rejecting_critic(state: ConspectState) -> dict[str, Any]:
+            report = CritiqueReport(
+                accepted=False,
+                summary="Ambiguous integral limit.",
+                issues=[
+                    CritiqueIssue(
+                        block_index=0,
+                        category="formula",
+                        description="Unclear upper bound.",
+                    )
+                ],
+            )
+            return {
+                "status": ConspectStatus.CRITIQUING,
+                "critique": report,
+                "critique_history": [report],
+                "execution_trace": [NODE_CRITIC],
+            }
+
+        fake_compiler = FakeTexCompiler()
+        graph = build_conspect_graph(
+            critic_node=rejecting_critic,
+            tex_compiler=fake_compiler,
+            use_memory_checkpointer=True,
+            interrupt_after=[NODE_CRITIC],
+        )
+        config = {"configurable": {"thread_id": "interrupt-after-critic-1"}}
+
+        await graph.ainvoke(create_initial_conspect_state(synthetic_lecture), config=config)
+        snapshot = await graph.aget_state(config)
+        assert snapshot.next == (NODE_DRAFTING,)
+
+        await graph.aupdate_state(
+            config,
+            {"critique": CritiqueReport(accepted=True, summary="Human verified", issues=[])},
+            as_node=NODE_CRITIC,
+        )
+        rerouted_snapshot = await graph.aget_state(config)
+        assert rerouted_snapshot.next == (NODE_COMPILER,)
+
+        resumed = await graph.ainvoke(None, config=config)
+        assert resumed["status"] == ConspectStatus.COMPLETED
+        assert resumed["execution_trace"] == [NODE_DRAFTING, NODE_CRITIC, NODE_COMPILER]
+        assert fake_compiler.call_count == 1
