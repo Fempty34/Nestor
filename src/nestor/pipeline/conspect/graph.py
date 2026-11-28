@@ -1,6 +1,6 @@
 """LangGraph topology and checkpointer wiring for the conspect contour."""
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Literal
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -28,10 +28,53 @@ NODE_CRITIC = "critic"
 NODE_COMPILER = "compiler"
 NODE_PATCHING = "patching"
 
+VALID_CONSPECT_NODES: frozenset[str] = frozenset(
+    {
+        NODE_DRAFTING,
+        NODE_CRITIC,
+        NODE_COMPILER,
+        NODE_PATCHING,
+    }
+)
+DEFAULT_REVIEW_INTERRUPT_BEFORE: tuple[str, ...] = (NODE_COMPILER,)
+
 DEFAULT_MAX_DRAFT_ATTEMPTS = 3
 DEFAULT_MAX_PATCH_ATTEMPTS = 3
 
 type ConspectNode = Callable[[ConspectState], Awaitable[dict[str, Any]] | dict[str, Any]]
+type InterruptTarget = Sequence[str] | Literal["*"] | None
+
+
+def normalize_interrupt_points(
+    target: InterruptTarget,
+    *,
+    param_name: str,
+) -> list[str] | Literal["*"] | None:
+    """Validate and normalize LangGraph ``interrupt_before`` / ``interrupt_after`` targets."""
+    if target is None:
+        return None
+    if isinstance(target, str):
+        if target == "*":
+            return "*"
+        msg = f"'{param_name}' must be a sequence of node names or '*', got bare string {target!r}."
+        raise ValueError(msg)
+
+    normalized: list[str] = []
+    invalid: list[str] = []
+    for node_name in target:
+        if node_name not in VALID_CONSPECT_NODES:
+            invalid.append(node_name)
+        elif node_name not in normalized:
+            normalized.append(node_name)
+
+    if invalid:
+        valid_list = ", ".join(sorted(VALID_CONSPECT_NODES))
+        msg = (
+            f"Invalid '{param_name}' node(s): {', '.join(invalid)}. Expected one of: {valid_list}."
+        )
+        raise ValueError(msg)
+
+    return normalized or None
 
 
 def create_memory_checkpointer() -> MemorySaver:
@@ -232,6 +275,8 @@ def build_conspect_graph(
     tex_compiler: TexCompiler | None = None,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
     use_memory_checkpointer: bool = False,
+    interrupt_before: InterruptTarget = None,
+    interrupt_after: InterruptTarget = None,
 ) -> CompiledStateGraph[ConspectState, Any, ConspectState, ConspectState]:
     """Construct and compile the conspect generation LangGraph topology.
 
@@ -252,6 +297,10 @@ def build_conspect_graph(
         checkpointer: Explicit LangGraph checkpointer instance (e.g. PostgresSaver).
         use_memory_checkpointer: When True and checkpointer is None, attaches a new
             MemorySaver configured for local development.
+        interrupt_before: Optional node name(s) or ``"*"`` where execution pauses
+            before the node runs for Human-in-the-Loop inspection.
+        interrupt_after: Optional node name(s) or ``"*"`` where execution pauses
+            after the node runs for Human-in-the-Loop inspection.
 
     Returns:
         Compiled LangGraph StateGraph ready for sync or async invocation.
@@ -260,9 +309,26 @@ def build_conspect_graph(
         msg = "Pass either 'checkpointer' or 'use_memory_checkpointer=True', not both."
         raise ValueError(msg)
 
+    normalized_before = normalize_interrupt_points(
+        interrupt_before,
+        param_name="interrupt_before",
+    )
+    normalized_after = normalize_interrupt_points(
+        interrupt_after,
+        param_name="interrupt_after",
+    )
     resolved_checkpointer = (
         create_memory_checkpointer() if use_memory_checkpointer else checkpointer
     )
+    if (normalized_before is not None or normalized_after is not None) and (
+        resolved_checkpointer is None
+    ):
+        msg = (
+            "Configuring 'interrupt_before' or 'interrupt_after' requires a checkpointer "
+            "(pass 'checkpointer' or 'use_memory_checkpointer=True')."
+        )
+        raise ValueError(msg)
+
     resolved_drafting = (
         drafting_node
         or (create_drafting_node(llm_client) if llm_client is not None else None)
@@ -314,4 +380,8 @@ def build_conspect_graph(
     )
     builder.add_edge(NODE_PATCHING, NODE_COMPILER)
 
-    return builder.compile(checkpointer=resolved_checkpointer)
+    return builder.compile(
+        checkpointer=resolved_checkpointer,
+        interrupt_before=normalized_before,
+        interrupt_after=normalized_after,
+    )

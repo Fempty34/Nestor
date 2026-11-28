@@ -3,14 +3,25 @@
 import pytest
 from pydantic import ValidationError
 
-from nestor.domain.contracts.dtc import LectureDTC
+from nestor.domain.contracts.dtc import (
+    CourseMetadata,
+    DTCBlock,
+    DTCBlockMetadata,
+    LectureDTC,
+    TimeRange,
+)
 from nestor.pipeline.conspect.state import (
     CHECKPOINT_ALLOWED_TYPES,
+    AmbiguousMathSection,
     ConspectStatus,
     CritiqueIssue,
     CritiqueReport,
     CritiqueSeverity,
+    DTCBlockOverride,
+    HumanOverrideRecord,
+    apply_block_overrides,
     create_initial_conspect_state,
+    extract_ambiguous_math_sections,
 )
 from nestor.ports.compiler import CompilationResult
 
@@ -119,3 +130,91 @@ class TestCritiqueModels:
         assert CompilationResult in CHECKPOINT_ALLOWED_TYPES
         assert CritiqueReport in CHECKPOINT_ALLOWED_TYPES
         assert ConspectStatus in CHECKPOINT_ALLOWED_TYPES
+        assert HumanOverrideRecord in CHECKPOINT_ALLOWED_TYPES
+        assert AmbiguousMathSection in CHECKPOINT_ALLOWED_TYPES
+        assert DTCBlockOverride in CHECKPOINT_ALLOWED_TYPES
+
+
+class TestAmbiguousMathAndOverrides:
+    """Tests for ambiguous math section extraction and DTC block overrides."""
+
+    def test_extract_ambiguous_math_sections_flags_low_conf_and_critic_blocks(
+        self, sample_course_metadata: CourseMetadata
+    ) -> None:
+        """Flags blocks below threshold or referenced by Critic issues without duplication."""
+        lecture = LectureDTC(
+            course_metadata=sample_course_metadata,
+            blocks=[
+                DTCBlock(
+                    index=0,
+                    time_range=TimeRange(start=0.0, end=10.0),
+                    board_content=r"f(x) = x^2",
+                    metadata=DTCBlockMetadata(confidence=0.95, has_formula=True),
+                ),
+                DTCBlock(
+                    index=1,
+                    time_range=TimeRange(start=10.0, end=20.0),
+                    board_content=r"\int_0^? e^{-x^2} dx",
+                    metadata=DTCBlockMetadata(confidence=0.52, has_formula=True),
+                ),
+                DTCBlock(
+                    index=2,
+                    time_range=TimeRange(start=20.0, end=30.0),
+                    board_content=r"\lim_{n\to\infty} a_n = L",
+                    metadata=DTCBlockMetadata(confidence=0.88, has_formula=True),
+                ),
+            ],
+        )
+        critique = CritiqueReport(
+            accepted=False,
+            summary="Check block 1 and 2",
+            issues=[
+                CritiqueIssue(
+                    block_index=1,
+                    category="formula",
+                    description="Upper integration limit is illegible.",
+                ),
+                CritiqueIssue(
+                    block_index=2,
+                    category="hypothesis",
+                    description="Monotonicity assumption omitted.",
+                ),
+            ],
+        )
+
+        sections = extract_ambiguous_math_sections(lecture, critique, confidence_threshold=0.75)
+        assert [section.block_index for section in sections] == [1, 2]
+        assert "Low-confidence math block" in sections[0].reason
+        assert "1 critic issue(s) flagged" in sections[0].reason
+        assert len(sections[0].related_issues) == 1
+        assert "1 critic issue(s) flagged" in sections[1].reason
+
+    def test_apply_block_overrides_updates_target_and_validates_bounds(
+        self, synthetic_lecture: LectureDTC
+    ) -> None:
+        """Applies targeted block overrides immutably and rejects invalid indices."""
+        updated = apply_block_overrides(
+            synthetic_lecture,
+            [DTCBlockOverride(block_index=0, board_content=r"\int_0^\infty e^{-x^2} dx")],
+        )
+        assert updated.blocks[0].board_content == r"\int_0^\infty e^{-x^2} dx"
+        assert updated.blocks[0].metadata.confidence == 1.0
+        assert updated.blocks[0].lector_speech == synthetic_lecture.blocks[0].lector_speech
+
+        with pytest.raises(ValidationError):
+            DTCBlockOverride(block_index=0)
+
+        with pytest.raises(ValueError, match="out of range"):
+            apply_block_overrides(
+                synthetic_lecture,
+                [DTCBlockOverride(block_index=99, board_content="bad")],
+            )
+
+        with pytest.raises(ValueError, match="Duplicate block_index"):
+            apply_block_overrides(
+                synthetic_lecture,
+                [
+                    DTCBlockOverride(block_index=0, board_content="a"),
+                    DTCBlockOverride(block_index=0, board_content="b"),
+                ],
+            )

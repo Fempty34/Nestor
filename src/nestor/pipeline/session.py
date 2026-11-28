@@ -200,6 +200,14 @@ class TaskSession(BaseModel):
         default_factory=list,
         description="Ordered trace of executed conspect graph nodes.",
     )
+    pending_nodes: list[str] = Field(
+        default_factory=list,
+        description="Next LangGraph node(s) awaiting execution when paused at an interrupt.",
+    )
+    human_notes: str | None = Field(
+        default=None,
+        description="Latest reviewer notes submitted during Human-in-the-Loop review.",
+    )
     hitl_reason: str | None = Field(
         default=None,
         description="Explanation of why the session is paused for Human-in-the-Loop review.",
@@ -321,6 +329,8 @@ class SessionManager:
         critique: CritiqueReport | None = _UNSET,
         compiler_errors: list[LatexError] | None = _UNSET,
         execution_trace: list[str] | None = _UNSET,
+        pending_nodes: list[str] | None = _UNSET,
+        human_notes: str | None = _UNSET,
         hitl_reason: str | None = _UNSET,
         error_message: str | None = _UNSET,
     ) -> TaskSession:
@@ -367,6 +377,8 @@ class SessionManager:
                 "critique": critique,
                 "compiler_errors": compiler_errors,
                 "execution_trace": execution_trace,
+                "pending_nodes": pending_nodes,
+                "human_notes": human_notes,
                 "hitl_reason": hitl_reason,
                 "error_message": error_message,
             }
@@ -374,15 +386,58 @@ class SessionManager:
                 if field_value is not _UNSET:
                     updates[field_name] = (
                         list(field_value)
-                        if field_name in {"compiler_errors", "execution_trace"}
+                        if field_name in {"compiler_errors", "execution_trace", "pending_nodes"}
                         and field_value is not None
                         else field_value
                     )
 
             if to_status != SessionStatus.HITL_PAUSE and hitl_reason is _UNSET:
                 updates["hitl_reason"] = None
+            if to_status != SessionStatus.HITL_PAUSE and pending_nodes is _UNSET:
+                updates["pending_nodes"] = []
             if to_status == SessionStatus.COMPLETED and error_message is _UNSET:
                 updates["error_message"] = None
+
+            updated = current.model_copy(update=updates)
+            self._sessions[session_id] = updated
+            return updated
+
+    async def update_hitl_artifacts(
+        self,
+        session_id: str,
+        *,
+        lecture: LectureDTC | None = _UNSET,
+        draft_tex: str | None = _UNSET,
+        critique: CritiqueReport | None = _UNSET,
+        human_notes: str | None = _UNSET,
+        pending_nodes: list[str] | None = _UNSET,
+    ) -> TaskSession:
+        """Update staged artifacts on a session currently paused in ``HITL_PAUSE``."""
+        async with self._lock:
+            current = self._sessions.get(session_id)
+            if current is None:
+                raise SessionNotFoundError(session_id)
+            if current.status != SessionStatus.HITL_PAUSE:
+                raise InvalidStateTransitionError(
+                    session_id,
+                    current.status,
+                    SessionStatus.HITL_PAUSE,
+                )
+
+            updates: dict[str, Any] = {"updated_at": datetime.now(UTC)}
+            for field_name, field_value in (
+                ("lecture", lecture),
+                ("draft_tex", draft_tex),
+                ("critique", critique),
+                ("human_notes", human_notes),
+                ("pending_nodes", pending_nodes),
+            ):
+                if field_value is not _UNSET:
+                    updates[field_name] = (
+                        list(field_value)
+                        if field_name == "pending_nodes" and field_value is not None
+                        else field_value
+                    )
 
             updated = current.model_copy(update=updates)
             self._sessions[session_id] = updated

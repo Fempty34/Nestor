@@ -9,7 +9,7 @@ from fastapi import FastAPI
 from nestor.adapters.inbound.web.broadcaster import EventBroadcaster
 from nestor.adapters.inbound.web.logging import configure_logging
 from nestor.adapters.inbound.web.middleware import register_middlewares
-from nestor.adapters.inbound.web.routes import health_router, ws_router
+from nestor.adapters.inbound.web.routes import health_router, sessions_router, ws_router
 from nestor.adapters.inbound.web.settings import WebServerSettings, get_settings
 from nestor.pipeline.orchestrator import PipelineOrchestrator
 
@@ -74,6 +74,7 @@ def create_app(
 
     register_middlewares(app, resolved_settings)
     app.include_router(health_router)
+    app.include_router(sessions_router)
     app.include_router(ws_router)
 
     return app

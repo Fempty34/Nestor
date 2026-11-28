@@ -2,11 +2,18 @@
 
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Literal, Self
+from typing import Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from nestor.pipeline.conspect.state import ConspectStatus
+from nestor.pipeline.conspect.state import (
+    AmbiguousMathSection,
+    ConspectStatus,
+    CritiqueReport,
+    DTCBlockOverride,
+    HumanOverrideRecord,
+)
+from nestor.pipeline.orchestrator import CheckpointInspection
 from nestor.pipeline.session import SessionStateEvent, SessionStatus, TaskSession
 from nestor.ports.compiler import LatexError
 
@@ -54,6 +61,7 @@ class SessionStatusEvent(BaseModel):
     conspect_status: ConspectStatus | None = None
     reason: str | None = None
     hitl_reason: str | None = None
+    pending_nodes: list[str] = Field(default_factory=list)
     error_message: str | None = None
     has_pdf: bool = False
     execution_trace: list[str] = Field(default_factory=list)
@@ -75,6 +83,7 @@ class SessionStatusEvent(BaseModel):
             conspect_status=session.conspect_status,
             reason=latest.reason if latest is not None else None,
             hitl_reason=session.hitl_reason,
+            pending_nodes=list(session.pending_nodes),
             error_message=session.error_message,
             has_pdf=session.pdf_bytes is not None,
             execution_trace=list(session.execution_trace),
@@ -183,3 +192,129 @@ type StreamEvent = (
     | WebSocketErrorEvent
     | WebSocketPongEvent
 )
+
+
+class SessionOverrideRequest(BaseModel):
+    """HTTP request payload for submitting HITL overrides, edits, and graph resumption."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    approved: bool = Field(
+        default=True,
+        description="Approve continuation (True) or reject and fail the session (False).",
+    )
+    resume: bool = Field(
+        default=True,
+        description="Immediately resume graph execution (True) or stage edits while paused (False).",
+    )
+    edited_tex: str | None = Field(
+        default=None,
+        description="Optional replacement LaTeX source document to inject.",
+    )
+    block_overrides: list[DTCBlockOverride] = Field(
+        default_factory=list,
+        description="Targeted corrections for ambiguous or low-confidence DTC blocks.",
+    )
+    approve_critique: bool = Field(
+        default=False,
+        description="Manually override a rejected Critic report as accepted.",
+    )
+    critique_override: CritiqueReport | None = Field(
+        default=None,
+        description="Explicit replacement CritiqueReport to inject into graph state.",
+    )
+    human_notes: str | None = Field(
+        default=None,
+        description="Optional reviewer notes stored on the session and graph state.",
+    )
+    state_updates: dict[str, Any] | None = Field(
+        default=None,
+        description="Optional explicit ConspectState key overrides validated against injectable keys.",
+    )
+    as_node: str | None = Field(
+        default=None,
+        description="Optional LangGraph node name passed to aupdate_state(..., as_node=...).",
+    )
+    recompile: bool = Field(
+        default=False,
+        description="Force LaTeX recompilation when resuming from a post-loop HITL pause.",
+    )
+    reason: str | None = Field(
+        default=None,
+        description="Human-readable rationale recorded in session transition history.",
+    )
+    max_draft_attempts: int = Field(
+        default=3,
+        ge=1,
+        description="Maximum drafting budget if resuming from a post-preprocessing pause.",
+    )
+    max_patch_attempts: int = Field(
+        default=3,
+        ge=0,
+        description="Maximum compiler patching budget if resuming from a post-preprocessing pause.",
+    )
+
+    @model_validator(mode="after")
+    def validate_override_combinations(self) -> Self:
+        """Reject contradictory approval and critique override flag combinations."""
+        if self.approve_critique and self.critique_override is not None:
+            msg = "Pass either 'approve_critique=True' or 'critique_override', not both."
+            raise ValueError(msg)
+        if not self.approved and not self.resume:
+            msg = "Rejecting a session ('approved=False') requires 'resume=True'."
+            raise ValueError(msg)
+        return self
+
+
+class SessionDetailResponse(BaseModel):
+    """Detailed HTTP representation of a session, checkpoint state, and ambiguous math blocks."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    session_id: str
+    thread_id: str
+    status: SessionStatus
+    conspect_status: ConspectStatus | None = None
+    is_interrupted: bool = False
+    pending_nodes: list[str] = Field(default_factory=list)
+    hitl_reason: str | None = None
+    draft_tex: str | None = None
+    critique: CritiqueReport | None = None
+    ambiguous_sections: list[AmbiguousMathSection] = Field(default_factory=list)
+    compiler_errors: list[LatexError] = Field(default_factory=list)
+    execution_trace: list[str] = Field(default_factory=list)
+    human_notes: str | None = None
+    human_overrides: list[HumanOverrideRecord] = Field(default_factory=list)
+    has_pdf: bool = False
+    error_message: str | None = None
+    created_at: datetime
+    updated_at: datetime
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+
+    @classmethod
+    def from_inspection(cls, inspection: CheckpointInspection) -> Self:
+        """Construct an HTTP response model from a ``CheckpointInspection`` snapshot."""
+        session = inspection.session
+        return cls(
+            session_id=session.session_id,
+            thread_id=session.thread_id,
+            status=session.status,
+            conspect_status=session.conspect_status,
+            is_interrupted=inspection.is_interrupted,
+            pending_nodes=list(inspection.pending_nodes or session.pending_nodes),
+            hitl_reason=session.hitl_reason,
+            draft_tex=inspection.draft_tex,
+            critique=inspection.critique,
+            ambiguous_sections=list(inspection.ambiguous_sections),
+            compiler_errors=list(session.compiler_errors),
+            execution_trace=list(session.execution_trace),
+            human_notes=inspection.human_notes,
+            human_overrides=list(inspection.human_overrides),
+            has_pdf=session.pdf_bytes is not None,
+            error_message=session.error_message,
+            created_at=session.created_at,
+            updated_at=session.updated_at,
+            started_at=session.started_at,
+            completed_at=session.completed_at,
+        )

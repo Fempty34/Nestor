@@ -30,6 +30,7 @@ from nestor.pipeline.conspect.state import (
     CritiqueIssue,
     CritiqueReport,
     CritiqueSeverity,
+    DTCBlockOverride,
 )
 from nestor.pipeline.orchestrator import HitlPolicy, PipelineOrchestrator
 from nestor.pipeline.preprocessing import LecturePreprocessor
@@ -468,6 +469,181 @@ class TestHitlPauseAndResume:
         assert completed.status == SessionStatus.COMPLETED
         assert completed.pdf_bytes == MINIMAL_VALID_PDF_BYTES
         assert completed.execution_trace == ["step_one", "step_two"]
+
+    @pytest.mark.asyncio
+    async def test_orchestrator_interrupt_before_compiler_injects_overrides_and_resumes(
+        self,
+        sample_course_metadata: CourseMetadata,
+    ) -> None:
+        """Orchestrator interrupt_before=['compiler'] exposes ambiguous math and injects edits."""
+        ambiguous_lecture = LectureDTC(
+            course_metadata=sample_course_metadata,
+            blocks=[
+                DTCBlock(
+                    index=0,
+                    time_range=TimeRange(start=0.0, end=60.0),
+                    board_content=r"\int_0^? e^{-x^2} dx",
+                    lector_speech="Интеграл Пуассона.",
+                    metadata=DTCBlockMetadata(confidence=0.48, has_formula=True),
+                )
+            ],
+        )
+        initial_tex = _valid_tex(sample_course_metadata)
+        edited_tex = initial_tex.replace("Poisson Integral", "Verified Gaussian Integral")
+        tex_compiler = FakeTexCompiler()
+
+        orchestrator = PipelineOrchestrator(
+            llm_client=FakeLlmClient(responses=[initial_tex]),
+            critic_llm_client=FakeLlmClient(
+                responses=[CritiqueReport(accepted=True, summary="OK", issues=[])]
+            ),
+            tex_compiler=tex_compiler,
+            interrupt_before=[NODE_COMPILER],
+        )
+
+        dispatched = await orchestrator.dispatch_from_lecture(ambiguous_lecture)
+        paused = await orchestrator.wait_for_session(dispatched.session_id)
+
+        assert paused.status == SessionStatus.HITL_PAUSE
+        assert paused.pending_nodes == [NODE_COMPILER]
+        assert tex_compiler.call_count == 0
+
+        inspection = await orchestrator.get_checkpoint_inspection(paused.session_id)
+        assert inspection.is_interrupted is True
+        assert inspection.pending_nodes == (NODE_COMPILER,)
+        assert len(inspection.ambiguous_sections) == 1
+        assert inspection.ambiguous_sections[0].block_index == 0
+
+        staged = await orchestrator.inject_overrides(
+            paused.session_id,
+            block_overrides=[
+                DTCBlockOverride(
+                    block_index=0,
+                    board_content=r"\int_0^\infty e^{-x^2} dx = \frac{\sqrt{\pi}}{2}",
+                )
+            ],
+            human_notes="Checked upper bound from video frame.",
+        )
+        assert staged.status == SessionStatus.HITL_PAUSE
+        assert staged.human_notes == "Checked upper bound from video frame."
+        assert staged.lecture is not None
+        assert staged.lecture.blocks[0].metadata.confidence == 1.0
+
+        completed = await orchestrator.resume_session(
+            paused.session_id,
+            approved=True,
+            edited_tex=edited_tex,
+            reason="Manual math inspection approved",
+        )
+        assert completed.status == SessionStatus.COMPLETED
+        assert completed.pending_nodes == []
+        assert completed.draft_tex == edited_tex
+        assert completed.pdf_bytes == MINIMAL_VALID_PDF_BYTES
+        assert tex_compiler.call_count == 1
+        assert tex_compiler.last_call is not None
+        assert tex_compiler.last_call.source == edited_tex
+
+        post_inspection = await orchestrator.get_checkpoint_inspection(completed.session_id)
+        assert post_inspection.ambiguous_sections == []
+        assert len(post_inspection.human_overrides) == 2
+
+    @pytest.mark.asyncio
+    async def test_dynamic_ambiguous_math_policy_pauses_only_when_low_confidence(
+        self,
+        sample_course_metadata: CourseMetadata,
+    ) -> None:
+        """pause_before_compile_on_ambiguous_math triggers compiler interrupt only when needed."""
+        low_conf_lecture = LectureDTC(
+            course_metadata=sample_course_metadata,
+            blocks=[
+                DTCBlock(
+                    index=0,
+                    time_range=TimeRange(start=0.0, end=60.0),
+                    board_content=r"\sum_{k=1}^\infty a_k",
+                    metadata=DTCBlockMetadata(confidence=0.60, has_formula=True),
+                )
+            ],
+        )
+        high_conf_lecture = LectureDTC(
+            course_metadata=sample_course_metadata,
+            blocks=[
+                DTCBlock(
+                    index=0,
+                    time_range=TimeRange(start=0.0, end=60.0),
+                    board_content=r"\sum_{k=1}^\infty a_k",
+                    metadata=DTCBlockMetadata(confidence=0.95, has_formula=True),
+                )
+            ],
+        )
+        clean_tex = _valid_tex(sample_course_metadata)
+        orchestrator = PipelineOrchestrator(
+            llm_client=FakeLlmClient(default_response=clean_tex),
+            critic_llm_client=FakeLlmClient(
+                default_response=CritiqueReport(accepted=True, summary="OK", issues=[])
+            ),
+            tex_compiler=FakeTexCompiler(),
+        )
+        policy = HitlPolicy(pause_before_compile_on_ambiguous_math=True)
+
+        dispatched_low = await orchestrator.dispatch_from_lecture(
+            low_conf_lecture,
+            hitl_policy=policy,
+        )
+        paused_low = await orchestrator.wait_for_session(dispatched_low.session_id)
+        assert paused_low.status == SessionStatus.HITL_PAUSE
+        assert paused_low.pending_nodes == [NODE_COMPILER]
+
+        resumed_low = await orchestrator.resume_session(paused_low.session_id, approved=True)
+        assert resumed_low.status == SessionStatus.COMPLETED
+
+        dispatched_high = await orchestrator.dispatch_from_lecture(
+            high_conf_lecture,
+            hitl_policy=policy,
+        )
+        completed_high = await orchestrator.wait_for_session(dispatched_high.session_id)
+        assert completed_high.status == SessionStatus.COMPLETED
+
+    @pytest.mark.asyncio
+    async def test_interrupt_after_critic_approve_critique_reroutes_to_compiler(
+        self,
+        synthetic_lecture: LectureDTC,
+    ) -> None:
+        """approve_critique=True at post-critic interrupt overrides rejection and compiles."""
+        clean_tex = _valid_tex(synthetic_lecture.course_metadata)
+        rejected = CritiqueReport(
+            accepted=False,
+            summary="Unclear notation",
+            issues=[
+                CritiqueIssue(
+                    block_index=0,
+                    category="notation",
+                    description="Verify constant factor.",
+                )
+            ],
+        )
+        tex_compiler = FakeTexCompiler()
+        orchestrator = PipelineOrchestrator(
+            llm_client=FakeLlmClient(responses=[clean_tex]),
+            critic_llm_client=FakeLlmClient(responses=[rejected]),
+            tex_compiler=tex_compiler,
+            interrupt_after=[NODE_CRITIC],
+        )
+
+        dispatched = await orchestrator.dispatch_from_lecture(synthetic_lecture)
+        paused = await orchestrator.wait_for_session(dispatched.session_id)
+        assert paused.status == SessionStatus.HITL_PAUSE
+        assert paused.pending_nodes == [NODE_DRAFTING]
+
+        completed = await orchestrator.resume_session(
+            paused.session_id,
+            approved=True,
+            approve_critique=True,
+            human_notes="Factor verified against textbook.",
+        )
+        assert completed.status == SessionStatus.COMPLETED
+        assert completed.pdf_bytes == MINIMAL_VALID_PDF_BYTES
+        assert completed.execution_trace == [NODE_DRAFTING, NODE_CRITIC, NODE_COMPILER]
+        assert tex_compiler.call_count == 1
 
 
 class TestConcurrencyCancellationAndShutdown:
