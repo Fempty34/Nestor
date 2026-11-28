@@ -1,0 +1,562 @@
+"""Integration tests for PipelineOrchestrator async dispatch and lifecycle management."""
+
+import asyncio
+from pathlib import Path
+
+import pytest
+
+from nestor.adapters.outbound.compiler.fake import MINIMAL_VALID_PDF_BYTES, FakeTexCompiler
+from nestor.adapters.outbound.ffmpeg.fake import FakeAudioProcessor
+from nestor.adapters.outbound.ffmpeg.fake_video import FakeVideoProcessor
+from nestor.adapters.outbound.llm.fake import FakeLlmClient
+from nestor.adapters.outbound.llm.fake_multimodal import FakeMultimodalBatchExtractor
+from nestor.domain.contracts.dtc import (
+    CourseMetadata,
+    DTCBlock,
+    DTCBlockMetadata,
+    LectureDTC,
+    TimeRange,
+)
+from nestor.pipeline.conspect.graph import (
+    NODE_COMPILER,
+    NODE_CRITIC,
+    NODE_DRAFTING,
+    build_conspect_graph,
+    create_memory_checkpointer,
+)
+from nestor.pipeline.conspect.nodes.drafting import build_canonical_preamble
+from nestor.pipeline.conspect.state import (
+    ConspectStatus,
+    CritiqueIssue,
+    CritiqueReport,
+    CritiqueSeverity,
+)
+from nestor.pipeline.orchestrator import HitlPolicy, PipelineOrchestrator
+from nestor.pipeline.preprocessing import LecturePreprocessor
+from nestor.pipeline.session import (
+    InvalidStateTransitionError,
+    SessionStatus,
+)
+from nestor.ports.audio import AudioExecutionError
+from nestor.ports.compiler import LatexErrorKind
+
+
+def _valid_tex(metadata: CourseMetadata) -> str:
+    preamble = build_canonical_preamble(metadata)
+    return (
+        f"{preamble}\n"
+        "\\begin{document}\n"
+        "\\section{Poisson Integral}\n"
+        "$\\int_0^\\infty e^{-x^2} dx = \\frac{\\sqrt{\\pi}}{2}$.\n"
+        "\\end{document}\n"
+    )
+
+
+@pytest.fixture
+def lecture_video_file(tmp_path: Path) -> Path:
+    """Create a minimal synthetic MP4 file for orchestration tests."""
+    video_path = tmp_path / "lecture_01.mp4"
+    video_path.write_bytes(b"\x00\x00\x00\x1cftypisom\x00\x00\x02\x00isomiso2mp41")
+    return video_path
+
+
+def _make_preprocessor(
+    *,
+    audio_processor: FakeAudioProcessor | None = None,
+    video_processor: FakeVideoProcessor | None = None,
+    multimodal_extractor: FakeMultimodalBatchExtractor | None = None,
+) -> LecturePreprocessor:
+    return LecturePreprocessor(
+        audio_processor=audio_processor
+        or FakeAudioProcessor(default_segment_count=1, default_segment_duration=120.0),
+        video_processor=video_processor
+        or FakeVideoProcessor(default_batch_count=1, default_frames_per_batch=5),
+        multimodal_extractor=multimodal_extractor or FakeMultimodalBatchExtractor(),
+    )
+
+
+class TestPipelineOrchestratorDispatch:
+    """Verifies async full-pipeline dispatch, artifact persistence, and error handling."""
+
+    @pytest.mark.asyncio
+    async def test_async_dispatch_full_pipeline_green_path(
+        self,
+        lecture_video_file: Path,
+        sample_course_metadata: CourseMetadata,
+    ) -> None:
+        """dispatch() returns PENDING immediately and completes full pipeline asynchronously."""
+        clean_tex = _valid_tex(sample_course_metadata)
+        drafting_llm = FakeLlmClient(responses=[clean_tex])
+        critic_llm = FakeLlmClient(
+            responses=[CritiqueReport(accepted=True, summary="Verified", issues=[])]
+        )
+        tex_compiler = FakeTexCompiler()
+
+        orchestrator = PipelineOrchestrator(
+            preprocessor=_make_preprocessor(),
+            llm_client=drafting_llm,
+            critic_llm_client=critic_llm,
+            tex_compiler=tex_compiler,
+        )
+
+        dispatched = await orchestrator.dispatch(
+            lecture_video_file,
+            course_metadata=sample_course_metadata,
+            session_id="full-green-1",
+        )
+        assert dispatched.status == SessionStatus.PENDING
+        assert dispatched.session_id == "full-green-1"
+
+        completed = await orchestrator.wait_for_session(dispatched.session_id)
+        assert completed.status == SessionStatus.COMPLETED
+        assert completed.is_terminal is True
+        assert completed.lecture is not None
+        assert completed.preprocessing_telemetry is not None
+        assert completed.conspect_status == ConspectStatus.COMPLETED
+        assert completed.pdf_bytes == MINIMAL_VALID_PDF_BYTES
+        assert completed.draft_tex == clean_tex
+        assert completed.execution_trace == [NODE_DRAFTING, NODE_CRITIC, NODE_COMPILER]
+        assert [ev.to_status for ev in completed.state_history] == [
+            SessionStatus.PENDING,
+            SessionStatus.PREPROCESSING,
+            SessionStatus.AGENT_LOOP,
+            SessionStatus.COMPLETED,
+        ]
+        assert orchestrator.active_task_count == 0
+
+    @pytest.mark.asyncio
+    async def test_dispatch_from_lecture_skips_preprocessing(
+        self,
+        synthetic_lecture: LectureDTC,
+    ) -> None:
+        """dispatch_from_lecture() enters AGENT_LOOP directly and completes."""
+        clean_tex = _valid_tex(synthetic_lecture.course_metadata)
+        orchestrator = PipelineOrchestrator(
+            llm_client=FakeLlmClient(responses=[clean_tex]),
+            critic_llm_client=FakeLlmClient(
+                responses=[CritiqueReport(accepted=True, summary="OK", issues=[])]
+            ),
+            tex_compiler=FakeTexCompiler(),
+        )
+
+        dispatched = await orchestrator.dispatch_from_lecture(synthetic_lecture)
+        completed = await orchestrator.wait_for_session(dispatched.session_id)
+
+        assert completed.status == SessionStatus.COMPLETED
+        assert completed.preprocessing_telemetry is None
+        assert completed.pdf_bytes == MINIMAL_VALID_PDF_BYTES
+        assert [ev.to_status for ev in completed.state_history] == [
+            SessionStatus.PENDING,
+            SessionStatus.AGENT_LOOP,
+            SessionStatus.COMPLETED,
+        ]
+
+    @pytest.mark.asyncio
+    async def test_preprocessing_failure_transitions_to_failed(
+        self,
+        tmp_path: Path,
+        lecture_video_file: Path,
+    ) -> None:
+        """Missing files or media adapter errors mark session FAILED with diagnostic message."""
+        orchestrator_missing = PipelineOrchestrator(preprocessor=_make_preprocessor())
+        missing_session = await orchestrator_missing.execute(tmp_path / "does_not_exist.mp4")
+
+        assert missing_session.status == SessionStatus.FAILED
+        assert missing_session.error_message is not None
+        assert "FileNotFoundError" in missing_session.error_message
+        assert [ev.to_status for ev in missing_session.state_history] == [
+            SessionStatus.PENDING,
+            SessionStatus.PREPROCESSING,
+            SessionStatus.FAILED,
+        ]
+
+        failing_audio = FakeAudioProcessor(error_to_raise=AudioExecutionError("ffmpeg crashed"))
+        orchestrator_audio_err = PipelineOrchestrator(
+            preprocessor=_make_preprocessor(audio_processor=failing_audio)
+        )
+        audio_failed = await orchestrator_audio_err.execute(lecture_video_file)
+
+        assert audio_failed.status == SessionStatus.FAILED
+        assert "AudioExecutionError" in (audio_failed.error_message or "")
+
+    @pytest.mark.asyncio
+    async def test_agent_loop_compilation_failure_transitions_to_failed(
+        self,
+        lecture_video_file: Path,
+        sample_course_metadata: CourseMetadata,
+    ) -> None:
+        """Exhausted compiler patching budget transitions AGENT_LOOP -> FAILED."""
+        clean_tex = _valid_tex(sample_course_metadata)
+        tex_compiler = FakeTexCompiler()
+        tex_compiler.enqueue_syntax_error(
+            message="Undefined control sequence.",
+            line=5,
+            kind=LatexErrorKind.UNDEFINED_CONTROL_SEQUENCE,
+            context=r"\badmacro",
+        )
+        tex_compiler.enqueue_syntax_error(
+            message="Undefined control sequence.",
+            line=5,
+            kind=LatexErrorKind.UNDEFINED_CONTROL_SEQUENCE,
+            context=r"\badmacro",
+        )
+
+        orchestrator = PipelineOrchestrator(
+            preprocessor=_make_preprocessor(),
+            llm_client=FakeLlmClient(responses=[clean_tex]),
+            critic_llm_client=FakeLlmClient(
+                responses=[CritiqueReport(accepted=True, summary="OK", issues=[])]
+            ),
+            patcher_llm_client=FakeLlmClient(responses=[clean_tex]),
+            tex_compiler=tex_compiler,
+        )
+
+        result = await orchestrator.execute(
+            lecture_video_file,
+            course_metadata=sample_course_metadata,
+            max_patch_attempts=1,
+        )
+
+        assert result.status == SessionStatus.FAILED
+        assert result.conspect_status == ConspectStatus.FAILED
+        assert result.pdf_bytes is None
+        assert len(result.compiler_errors) == 1
+        assert [ev.to_status for ev in result.state_history] == [
+            SessionStatus.PENDING,
+            SessionStatus.PREPROCESSING,
+            SessionStatus.AGENT_LOOP,
+            SessionStatus.FAILED,
+        ]
+
+    @pytest.mark.asyncio
+    async def test_constructor_and_budget_validation(self, lecture_video_file: Path) -> None:
+        """Reject conflicting graph arguments, invalid concurrency, and bad budgets."""
+        graph = build_conspect_graph(use_memory_checkpointer=True)
+        with pytest.raises(ValueError, match="conspect_graph"):
+            PipelineOrchestrator(conspect_graph=graph, llm_client=FakeLlmClient())
+
+        with pytest.raises(ValueError, match="max_concurrent_tasks"):
+            PipelineOrchestrator(max_concurrent_tasks=0)
+
+        orchestrator = PipelineOrchestrator()
+        with pytest.raises(ValueError, match="max_draft_attempts"):
+            await orchestrator.dispatch(lecture_video_file, max_draft_attempts=0)
+
+        with pytest.raises(ValueError, match="max_patch_attempts"):
+            await orchestrator.dispatch(lecture_video_file, max_patch_attempts=-1)
+
+
+class TestHitlPauseAndResume:
+    """Verifies HITL_PAUSE triggers, LaTeX edits, approvals, rejections, and interrupts."""
+
+    @pytest.mark.asyncio
+    async def test_hitl_pause_before_completion_and_approve(
+        self,
+        lecture_video_file: Path,
+        sample_course_metadata: CourseMetadata,
+    ) -> None:
+        """pause_before_completion enters HITL_PAUSE and completes upon approval."""
+        clean_tex = _valid_tex(sample_course_metadata)
+        orchestrator = PipelineOrchestrator(
+            preprocessor=_make_preprocessor(),
+            llm_client=FakeLlmClient(responses=[clean_tex]),
+            critic_llm_client=FakeLlmClient(
+                responses=[CritiqueReport(accepted=True, summary="OK", issues=[])]
+            ),
+            tex_compiler=FakeTexCompiler(),
+            default_hitl_policy=HitlPolicy(pause_before_completion=True),
+        )
+
+        paused = await orchestrator.execute(
+            lecture_video_file,
+            course_metadata=sample_course_metadata,
+        )
+        assert paused.status == SessionStatus.HITL_PAUSE
+        assert paused.hitl_reason is not None
+        assert paused.pdf_bytes == MINIMAL_VALID_PDF_BYTES
+
+        completed = await orchestrator.resume_session(paused.session_id, approved=True)
+        assert completed.status == SessionStatus.COMPLETED
+        assert completed.hitl_reason is None
+        assert [ev.to_status for ev in completed.state_history] == [
+            SessionStatus.PENDING,
+            SessionStatus.PREPROCESSING,
+            SessionStatus.AGENT_LOOP,
+            SessionStatus.HITL_PAUSE,
+            SessionStatus.COMPLETED,
+        ]
+
+    @pytest.mark.asyncio
+    async def test_hitl_pause_on_low_confidence_with_edited_tex_recompile(
+        self,
+        lecture_video_file: Path,
+        sample_course_metadata: CourseMetadata,
+    ) -> None:
+        """Low-confidence block triggers HITL_PAUSE; edited LaTeX recompiles via AGENT_LOOP."""
+        low_conf_blocks = [
+            DTCBlock(
+                index=0,
+                time_range=TimeRange(start=0.0, end=120.0),
+                board_content=r"x^2 + y^2 = r^2",
+                lector_speech="Уравнение окружности.",
+                metadata=DTCBlockMetadata(confidence=0.55, has_formula=True),
+            )
+        ]
+        extractor = FakeMultimodalBatchExtractor(default_blocks=low_conf_blocks)
+        clean_tex = _valid_tex(sample_course_metadata)
+        edited_tex = clean_tex.replace("Poisson Integral", "Edited Integral")
+        tex_compiler = FakeTexCompiler()
+
+        orchestrator = PipelineOrchestrator(
+            preprocessor=_make_preprocessor(multimodal_extractor=extractor),
+            llm_client=FakeLlmClient(responses=[clean_tex]),
+            critic_llm_client=FakeLlmClient(
+                responses=[CritiqueReport(accepted=True, summary="OK", issues=[])]
+            ),
+            tex_compiler=tex_compiler,
+        )
+
+        paused = await orchestrator.execute(
+            lecture_video_file,
+            course_metadata=sample_course_metadata,
+            hitl_policy=HitlPolicy(pause_on_low_confidence=True, confidence_threshold=0.75),
+        )
+        assert paused.status == SessionStatus.HITL_PAUSE
+        assert "low-confidence" in (paused.hitl_reason or "")
+        assert tex_compiler.call_count == 1
+
+        completed = await orchestrator.resume_session(
+            paused.session_id,
+            approved=True,
+            edited_tex=edited_tex,
+        )
+        assert completed.status == SessionStatus.COMPLETED
+        assert completed.draft_tex == edited_tex
+        assert tex_compiler.call_count == 2
+        assert tex_compiler.last_call is not None
+        assert tex_compiler.last_call.source == edited_tex
+        assert [ev.to_status for ev in completed.state_history] == [
+            SessionStatus.PENDING,
+            SessionStatus.PREPROCESSING,
+            SessionStatus.AGENT_LOOP,
+            SessionStatus.HITL_PAUSE,
+            SessionStatus.AGENT_LOOP,
+            SessionStatus.COMPLETED,
+        ]
+
+    @pytest.mark.asyncio
+    async def test_hitl_pause_on_unresolved_critique_and_rejection(
+        self,
+        synthetic_lecture: LectureDTC,
+    ) -> None:
+        """Unresolved critique triggers HITL_PAUSE; human rejection transitions to FAILED."""
+        clean_tex = _valid_tex(synthetic_lecture.course_metadata)
+        rejected_report = CritiqueReport(
+            accepted=False,
+            summary="Missing continuity assumption",
+            issues=[
+                CritiqueIssue(
+                    severity=CritiqueSeverity.ERROR,
+                    category="hypothesis",
+                    description="Theorem requires continuity.",
+                )
+            ],
+        )
+        orchestrator = PipelineOrchestrator(
+            llm_client=FakeLlmClient(responses=[clean_tex]),
+            critic_llm_client=FakeLlmClient(responses=[rejected_report]),
+            tex_compiler=FakeTexCompiler(),
+        )
+
+        dispatched = await orchestrator.dispatch_from_lecture(
+            synthetic_lecture,
+            hitl_policy=HitlPolicy(pause_on_unresolved_critique=True),
+            max_draft_attempts=1,
+        )
+        paused = await orchestrator.wait_for_session(dispatched.session_id)
+        assert paused.status == SessionStatus.HITL_PAUSE
+
+        failed = await orchestrator.resume_session(
+            paused.session_id,
+            approved=False,
+            reason="Rejected by reviewer due to missing hypothesis",
+        )
+        assert failed.status == SessionStatus.FAILED
+        assert failed.error_message == "Rejected by reviewer due to missing hypothesis"
+
+    @pytest.mark.asyncio
+    async def test_hitl_pause_after_preprocessing_and_resume_runs_agent_loop(
+        self,
+        lecture_video_file: Path,
+        sample_course_metadata: CourseMetadata,
+    ) -> None:
+        """pause_after_preprocessing halts before AGENT_LOOP and resumes into conspect graph."""
+        clean_tex = _valid_tex(sample_course_metadata)
+        orchestrator = PipelineOrchestrator(
+            preprocessor=_make_preprocessor(),
+            llm_client=FakeLlmClient(responses=[clean_tex]),
+            critic_llm_client=FakeLlmClient(
+                responses=[CritiqueReport(accepted=True, summary="OK", issues=[])]
+            ),
+            tex_compiler=FakeTexCompiler(),
+        )
+
+        paused = await orchestrator.execute(
+            lecture_video_file,
+            course_metadata=sample_course_metadata,
+            hitl_policy=HitlPolicy(pause_after_preprocessing=True),
+        )
+        assert paused.status == SessionStatus.HITL_PAUSE
+        assert paused.lecture is not None
+        assert paused.draft_tex is None
+
+        completed = await orchestrator.resume_session(paused.session_id, approved=True)
+        assert completed.status == SessionStatus.COMPLETED
+        assert completed.pdf_bytes == MINIMAL_VALID_PDF_BYTES
+        assert [ev.to_status for ev in completed.state_history] == [
+            SessionStatus.PENDING,
+            SessionStatus.PREPROCESSING,
+            SessionStatus.HITL_PAUSE,
+            SessionStatus.AGENT_LOOP,
+            SessionStatus.COMPLETED,
+        ]
+
+    @pytest.mark.asyncio
+    async def test_langgraph_interrupt_triggers_hitl_pause_and_resumes_from_checkpoint(
+        self,
+        synthetic_lecture: LectureDTC,
+    ) -> None:
+        """Checkpointed graph interrupt pauses in HITL_PAUSE and resumes cleanly."""
+        from langgraph.graph import END, START, StateGraph
+
+        from nestor.pipeline.conspect.state import ConspectState
+
+        def step_one(state: ConspectState) -> dict[str, object]:
+            return {
+                "status": ConspectStatus.DRAFTING,
+                "draft_tex": r"\documentclass{article}\begin{document}hello\end{document}",
+                "execution_trace": ["step_one"],
+            }
+
+        def step_two(state: ConspectState) -> dict[str, object]:
+            return {
+                "status": ConspectStatus.COMPLETED,
+                "pdf_bytes": MINIMAL_VALID_PDF_BYTES,
+                "execution_trace": ["step_two"],
+            }
+
+        builder: StateGraph[ConspectState] = StateGraph(ConspectState)
+        builder.add_node("step_one", step_one)
+        builder.add_node("step_two", step_two)
+        builder.add_edge(START, "step_one")
+        builder.add_edge("step_one", "step_two")
+        builder.add_edge("step_two", END)
+        interrupted_graph = builder.compile(
+            checkpointer=create_memory_checkpointer(),
+            interrupt_before=["step_two"],
+        )
+
+        orchestrator = PipelineOrchestrator(conspect_graph=interrupted_graph)
+        dispatched = await orchestrator.dispatch_from_lecture(synthetic_lecture)
+        paused = await orchestrator.wait_for_session(dispatched.session_id)
+
+        assert paused.status == SessionStatus.HITL_PAUSE
+        assert "step_two" in (paused.hitl_reason or "")
+        assert paused.execution_trace == ["step_one"]
+
+        completed = await orchestrator.resume_session(paused.session_id, approved=True)
+        assert completed.status == SessionStatus.COMPLETED
+        assert completed.pdf_bytes == MINIMAL_VALID_PDF_BYTES
+        assert completed.execution_trace == ["step_one", "step_two"]
+
+
+class TestConcurrencyCancellationAndShutdown:
+    """Verifies concurrency caps, non-destructive wait timeouts, cancel, and shutdown."""
+
+    @pytest.mark.asyncio
+    async def test_max_concurrent_tasks_and_shielded_wait_timeout(
+        self,
+        lecture_video_file: Path,
+        sample_course_metadata: CourseMetadata,
+    ) -> None:
+        """Semaphore serializes concurrent jobs and wait_for_session timeout keeps task alive."""
+        active_calls = 0
+        peak_active = 0
+        release_event = asyncio.Event()
+
+        class SlowAudioProcessor(FakeAudioProcessor):
+            async def process_lecture_audio(self, video_path, output_dir, **kwargs):  # type: ignore[override]
+                nonlocal active_calls, peak_active
+                active_calls += 1
+                peak_active = max(peak_active, active_calls)
+                try:
+                    await release_event.wait()
+                    return await super().process_lecture_audio(video_path, output_dir, **kwargs)
+                finally:
+                    active_calls -= 1
+
+        clean_tex = _valid_tex(sample_course_metadata)
+        orchestrator = PipelineOrchestrator(
+            preprocessor=_make_preprocessor(audio_processor=SlowAudioProcessor()),
+            llm_client=FakeLlmClient(default_response=clean_tex),
+            critic_llm_client=FakeLlmClient(
+                default_response=CritiqueReport(accepted=True, summary="OK", issues=[])
+            ),
+            tex_compiler=FakeTexCompiler(),
+            max_concurrent_tasks=1,
+        )
+
+        s1 = await orchestrator.dispatch(lecture_video_file, course_metadata=sample_course_metadata)
+        s2 = await orchestrator.dispatch(lecture_video_file, course_metadata=sample_course_metadata)
+
+        with pytest.raises(asyncio.TimeoutError):
+            await orchestrator.wait_for_session(s1.session_id, timeout=0.03)
+
+        assert orchestrator.active_task_count == 2
+        assert peak_active == 1
+
+        release_event.set()
+        done1, done2 = await asyncio.gather(
+            orchestrator.wait_for_session(s1.session_id),
+            orchestrator.wait_for_session(s2.session_id),
+        )
+        assert done1.status == SessionStatus.COMPLETED
+        assert done2.status == SessionStatus.COMPLETED
+        assert peak_active == 1
+
+    @pytest.mark.asyncio
+    async def test_cancel_session_and_shutdown(
+        self,
+        lecture_video_file: Path,
+        sample_course_metadata: CourseMetadata,
+    ) -> None:
+        """cancel_session marks active task FAILED; terminal sessions cannot be cancelled."""
+        started_event = asyncio.Event()
+        never_finish = asyncio.Event()
+
+        class BlockingAudioProcessor(FakeAudioProcessor):
+            async def process_lecture_audio(self, video_path, output_dir, **kwargs):  # type: ignore[override]
+                started_event.set()
+                await never_finish.wait()
+                return await super().process_lecture_audio(video_path, output_dir, **kwargs)
+
+        orchestrator = PipelineOrchestrator(
+            preprocessor=_make_preprocessor(audio_processor=BlockingAudioProcessor()),
+        )
+
+        s1 = await orchestrator.dispatch(lecture_video_file, course_metadata=sample_course_metadata)
+        await started_event.wait()
+
+        cancelled = await orchestrator.cancel_session(s1.session_id, reason="User aborted")
+        assert cancelled.status == SessionStatus.FAILED
+
+        with pytest.raises(InvalidStateTransitionError):
+            await orchestrator.cancel_session(s1.session_id)
+
+        s2 = await orchestrator.dispatch(lecture_video_file, course_metadata=sample_course_metadata)
+        await asyncio.sleep(0.01)
+        await orchestrator.shutdown(cancel_active=True, timeout=2.0)
+
+        s2_after = await orchestrator.get_session(s2.session_id)
+        assert s2_after.status == SessionStatus.FAILED
+        assert orchestrator.active_task_count == 0

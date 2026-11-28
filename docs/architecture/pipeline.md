@@ -134,7 +134,40 @@ Because `build_conspect_graph` accepts per-role `LlmClient` ports (`llm_client`,
 
 ---
 
+## Async Orchestration & Session Lifecycle
+
+To bridge both contours without leaking HTTP transport concerns into core logic, `PipelineOrchestrator` (`src/nestor/pipeline/orchestrator.py`) and `SessionManager` (`src/nestor/pipeline/session.py`) manage asynchronous full-pipeline dispatch, concurrency limits, and task session state transitions:
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING : create_session / dispatch
+    PENDING --> PREPROCESSING : start preprocessing
+    PENDING --> AGENT_LOOP : dispatch_from_lecture
+    PENDING --> FAILED : cancelled while queued
+
+    PREPROCESSING --> AGENT_LOOP : DTC assembled
+    PREPROCESSING --> HITL_PAUSE : pause_after_preprocessing
+    PREPROCESSING --> FAILED : media or OCR error
+
+    AGENT_LOOP --> HITL_PAUSE : interrupt or HitlPolicy match
+    AGENT_LOOP --> COMPLETED : PDF compiled
+    AGENT_LOOP --> FAILED : budget exhausted or runtime error
+
+    HITL_PAUSE --> AGENT_LOOP : resume with edits or graph resume
+    HITL_PAUSE --> COMPLETED : human approval
+    HITL_PAUSE --> FAILED : human rejection or cancel
+
+    COMPLETED --> [*]
+    FAILED --> [*]
+```
+
+- **Coroutine-Safe Session State (`SessionManager`):** Stores immutable `TaskSession` snapshots protected by an `asyncio.Lock`, validates every transition against `VALID_SESSION_TRANSITIONS`, and records an append-only `state_history` (`SessionStateEvent`).
+- **Non-Blocking Dispatch (`PipelineOrchestrator.dispatch`):** Registers a `PENDING` session, launches background `asyncio.Task` execution gated by an optional `max_concurrent_tasks` semaphore, and exposes `wait_for_session` (using `asyncio.shield`), `pause_session`, `resume_session`, `cancel_session`, and `shutdown`.
+- **Configurable HITL Checkpoints (`HitlPolicy`):** Supports optional pauses after preprocessing, on low-confidence DTC blocks, on unresolved Critic feedback, before completion, or automatically when an injected LangGraph checkpointer pauses on an interrupt.
+
+---
+
 ## Non-Goals (Current Scope)
 
-- Persistent database checkpointers (e.g., `PostgresSaver`) and distributed background job queues are deferred to the application server integration phase.
-- Multi-lecture textbook merging and Human-in-the-Loop `interrupt_before` / `interrupt_after` web UI pauses are outside the single-lecture conspect graph MVP.
+- Persistent database checkpointers (e.g., `PostgresSaver`), persistent session repositories, and distributed background job queues are deferred to the application server integration phase.
+- Multi-lecture textbook merging remains outside the single-lecture orchestration MVP.
