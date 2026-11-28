@@ -25,6 +25,7 @@ from nestor.pipeline.conspect import (
     route_after_critic,
     should_continue_drafting,
 )
+from nestor.pipeline.events import PipelineEventObserver
 from nestor.pipeline.orchestrator import HitlPolicy, PipelineOrchestrator
 from nestor.pipeline.preprocessing import (
     DTCLecture,
@@ -70,6 +71,7 @@ __all__ = [
     "InvalidStateTransitionError",
     "LecturePreprocessor",
     "PatchingError",
+    "PipelineEventObserver",
     "PipelineOrchestrator",
     "PreprocessingResult",
     "PreprocessingTelemetry",

@@ -78,6 +78,17 @@ class WebServerSettings(BaseSettings):
     log_level: LogLevel = Field(default=LogLevel.INFO)
     log_format: LogFormat = Field(default=LogFormat.TEXT)
 
+    ws_max_queue_size: int = Field(
+        default=256,
+        ge=1,
+        description="Maximum buffered outbound WebSocket events per connected subscriber.",
+    )
+    ws_history_limit: int = Field(
+        default=200,
+        ge=0,
+        description="Maximum historical stream events retained per session for late subscribers.",
+    )
+
     @field_validator("log_level", mode="before")
     @classmethod
     def _normalize_log_level(cls, value: object) -> object:
