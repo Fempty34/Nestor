@@ -2,7 +2,7 @@
 
 import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 from nestor.domain.contracts.dtc import CourseMetadata, DTCBlock, LectureDTC
@@ -210,12 +210,38 @@ def format_dtc_blocks_for_prompt(lecture: LectureDTC) -> str:
     return "\n\n".join(_format_single_block(block) for block in lecture.blocks)
 
 
-def _format_critique_section(critique: CritiqueReport, previous_draft: str) -> str:
-    """Format Critic feedback and prior draft for a targeted revision pass."""
-    lines: list[str] = [
-        "### Revision Feedback from Critic Agent",
-        f"Overall assessment: {critique.summary or 'Revision required.'}",
-    ]
+def _format_prior_critiques_section(prior_critiques: Sequence[CritiqueReport]) -> str:
+    """Summarize earlier critique rounds so subsequent revisions avoid regressions."""
+    lines: list[str] = ["### Earlier Critique History (Avoid Regressions)"]
+    for round_idx, report in enumerate(prior_critiques, start=1):
+        lines.append(f"Round #{round_idx}: {report.summary or 'Revision requested.'}")
+        for issue in report.issues:
+            loc = f"Line {issue.line}" if issue.line is not None else "General"
+            lines.append(
+                f"  - [{issue.severity.value.upper()}] ({issue.category}, {loc}) "
+                f"{issue.description}"
+            )
+    return "\n".join(lines)
+
+
+def _format_critique_section(
+    critique: CritiqueReport,
+    previous_draft: str,
+    *,
+    prior_critiques: Sequence[CritiqueReport] | None = None,
+) -> str:
+    """Format Critic feedback, prior round history, and prior draft for targeted revision."""
+    lines: list[str] = []
+    if prior_critiques:
+        lines.append(_format_prior_critiques_section(prior_critiques))
+        lines.append("")
+
+    lines.extend(
+        [
+            "### Revision Feedback from Critic Agent",
+            f"Overall assessment: {critique.summary or 'Revision required.'}",
+        ]
+    )
     if critique.issues:
         lines.append("Issues to fix:")
         for idx, issue in enumerate(critique.issues, start=1):
@@ -254,6 +280,7 @@ def build_drafting_user_prompt(
     *,
     critique: CritiqueReport | None = None,
     previous_draft: str = "",
+    prior_critiques: Sequence[CritiqueReport] | None = None,
 ) -> str:
     """Build the full user prompt containing metadata, preamble blueprint, and DTC blocks.
 
@@ -261,6 +288,8 @@ def build_drafting_user_prompt(
         lecture: Canonical DTC lecture payload.
         critique: Optional unaccepted CritiqueReport triggering a revision pass.
         previous_draft: Prior LaTeX draft used as reference during revision.
+        prior_critiques: Optional earlier critique rounds prior to ``critique`` so
+            multi-iteration revisions avoid regressing on previously flagged issues.
 
     Returns:
         Formatted user prompt ready for ``LlmClient.generate``.
@@ -286,7 +315,13 @@ def build_drafting_user_prompt(
     ]
 
     if critique is not None and not critique.accepted:
-        sections.append(_format_critique_section(critique, previous_draft))
+        sections.append(
+            _format_critique_section(
+                critique,
+                previous_draft,
+                prior_critiques=prior_critiques,
+            )
+        )
     else:
         sections.append(
             "### Generation Task\n"
@@ -359,17 +394,26 @@ def create_drafting_node(
     async def drafting_node(state: ConspectState) -> dict[str, Any]:
         lecture = state["lecture"]
         critique = state.get("critique")
+        critique_history = state.get("critique_history", [])
         previous_draft = state.get("draft_tex", "")
         draft_attempts = state.get("draft_attempts", 0)
 
         active_critique = critique if (critique is not None and not critique.accepted) else None
         is_revision = active_critique is not None
+        prior_critiques: list[CritiqueReport] = []
+        if active_critique is not None and critique_history:
+            prior_critiques = (
+                list(critique_history[:-1])
+                if critique_history[-1] == active_critique
+                else list(critique_history)
+            )
 
         system_instruction = build_drafting_system_prompt(lecture.course_metadata.language)
         prompt = build_drafting_user_prompt(
             lecture,
             critique=active_critique,
             previous_draft=previous_draft,
+            prior_critiques=prior_critiques or None,
         )
 
         logger.info(

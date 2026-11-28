@@ -19,6 +19,7 @@ from nestor.pipeline.conspect import (
     create_memory_checkpointer,
     route_after_compiler,
     route_after_critic,
+    should_continue_drafting,
 )
 from nestor.pipeline.preprocessing import (
     DTCLecture,
@@ -54,4 +55,5 @@ __all__ = [
     "process_lecture",
     "route_after_compiler",
     "route_after_critic",
+    "should_continue_drafting",
 ]

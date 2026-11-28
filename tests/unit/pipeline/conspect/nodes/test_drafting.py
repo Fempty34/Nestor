@@ -363,6 +363,64 @@ class TestDraftingNodeWithFakeLlmClient:
         assert r"\section{Initial Draft}" in fake_llm.last_call.prompt
 
     @pytest.mark.asyncio
+    async def test_multi_iteration_revision_feeds_current_and_prior_critiques(
+        self, synthetic_lecture: LectureDTC
+    ) -> None:
+        """Verify 3rd+ drafting pass includes both current feedback and earlier critique history."""
+        round1 = CritiqueReport(
+            accepted=False,
+            summary="Sign error in remarkable limit.",
+            issues=[
+                CritiqueIssue(
+                    block_index=0,
+                    line=6,
+                    severity=CritiqueSeverity.ERROR,
+                    category="formula",
+                    description="Limit was -1 instead of 1.",
+                )
+            ],
+        )
+        round2 = CritiqueReport(
+            accepted=False,
+            summary="Missing continuity hypothesis in Squeeze Theorem proof.",
+            issues=[
+                CritiqueIssue(
+                    block_index=2,
+                    line=9,
+                    severity=CritiqueSeverity.ERROR,
+                    category="hypothesis",
+                    description="State 0 < |x| < pi/2 before dividing by sin x.",
+                    suggestion="Add domain restriction 0 < |x| < pi/2.",
+                )
+            ],
+        )
+        v2_tex = _make_full_tex_document(section_title="Draft Two")
+        v3_tex = _make_full_tex_document(section_title="Draft Three")
+        fake_llm = FakeLlmClient(responses=[v3_tex])
+        node = create_drafting_node(fake_llm)
+
+        state: ConspectState = {
+            "lecture": synthetic_lecture,
+            "status": ConspectStatus.CRITIQUING,
+            "draft_tex": v2_tex,
+            "draft_attempts": 2,
+            "critique": round2,
+            "critique_history": [round1, round2],
+        }
+
+        update = await node(state)
+
+        assert update["draft_tex"] == v3_tex
+        assert update["draft_attempts"] == 3
+        assert fake_llm.last_call is not None
+        prompt = fake_llm.last_call.prompt
+        assert "Earlier Critique History (Avoid Regressions)" in prompt
+        assert "Round #1: Sign error in remarkable limit." in prompt
+        assert "Limit was -1 instead of 1." in prompt
+        assert "Missing continuity hypothesis in Squeeze Theorem proof." in prompt
+        assert "Add domain restriction 0 < |x| < pi/2." in prompt
+
+    @pytest.mark.asyncio
     async def test_empty_llm_response_raises_drafting_error(
         self, synthetic_lecture: LectureDTC
     ) -> None:
