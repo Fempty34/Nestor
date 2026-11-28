@@ -25,6 +25,7 @@ from nestor.pipeline.conspect import (
     route_after_critic,
     should_continue_drafting,
 )
+from nestor.pipeline.orchestrator import HitlPolicy, PipelineOrchestrator
 from nestor.pipeline.preprocessing import (
     DTCLecture,
     DTCSequence,
@@ -32,6 +33,19 @@ from nestor.pipeline.preprocessing import (
     PreprocessingResult,
     PreprocessingTelemetry,
     process_lecture,
+)
+from nestor.pipeline.session import (
+    TERMINAL_SESSION_STATUSES,
+    VALID_SESSION_TRANSITIONS,
+    InvalidStateTransitionError,
+    SessionAlreadyExistsError,
+    SessionAlreadyRunningError,
+    SessionError,
+    SessionManager,
+    SessionNotFoundError,
+    SessionStateEvent,
+    SessionStatus,
+    TaskSession,
 )
 
 __all__ = [
@@ -42,6 +56,8 @@ __all__ = [
     "NODE_CRITIC",
     "NODE_DRAFTING",
     "NODE_PATCHING",
+    "TERMINAL_SESSION_STATUSES",
+    "VALID_SESSION_TRANSITIONS",
     "ConspectNode",
     "ConspectState",
     "ConspectStatus",
@@ -50,10 +66,21 @@ __all__ = [
     "CritiqueSeverity",
     "DTCLecture",
     "DTCSequence",
+    "HitlPolicy",
+    "InvalidStateTransitionError",
     "LecturePreprocessor",
     "PatchingError",
+    "PipelineOrchestrator",
     "PreprocessingResult",
     "PreprocessingTelemetry",
+    "SessionAlreadyExistsError",
+    "SessionAlreadyRunningError",
+    "SessionError",
+    "SessionManager",
+    "SessionNotFoundError",
+    "SessionStateEvent",
+    "SessionStatus",
+    "TaskSession",
     "build_conspect_graph",
     "compile_tex_node",
     "create_compile_tex_node",
