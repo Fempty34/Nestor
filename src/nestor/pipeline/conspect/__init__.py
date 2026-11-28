@@ -12,6 +12,7 @@ from nestor.pipeline.conspect.graph import (
     create_memory_checkpointer,
     route_after_compiler,
     route_after_critic,
+    should_continue_drafting,
 )
 from nestor.pipeline.conspect.nodes.critic import CriticError, create_critic_node
 from nestor.pipeline.conspect.nodes.drafting import DraftingError, create_drafting_node
@@ -48,4 +49,5 @@ __all__ = [
     "create_memory_checkpointer",
     "route_after_compiler",
     "route_after_critic",
+    "should_continue_drafting",
 ]

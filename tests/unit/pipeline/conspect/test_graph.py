@@ -16,6 +16,7 @@ from nestor.pipeline.conspect.graph import (
     create_memory_checkpointer,
     route_after_compiler,
     route_after_critic,
+    should_continue_drafting,
 )
 from nestor.pipeline.conspect.state import (
     ConspectState,
@@ -61,6 +62,68 @@ class TestConspectRouting:
             "max_draft_attempts": 3,
         }
         assert route_after_critic(state) == NODE_COMPILER
+
+    def test_should_continue_drafting_exits_to_compiler_on_approval(
+        self, synthetic_lecture: LectureDTC
+    ) -> None:
+        """Approved critique routes to compiler even at max_draft_attempts."""
+        state: ConspectState = {
+            "lecture": synthetic_lecture,
+            "critique": CritiqueReport(accepted=True, summary="Verified"),
+            "draft_attempts": 3,
+            "max_draft_attempts": 3,
+        }
+        assert should_continue_drafting(state) == NODE_COMPILER
+
+    def test_should_continue_drafting_returns_drafting_within_budget(
+        self, synthetic_lecture: LectureDTC
+    ) -> None:
+        """Rejected critique with remaining iterations routes back to drafting."""
+        state: ConspectState = {
+            "lecture": synthetic_lecture,
+            "critique": CritiqueReport(accepted=False, summary="Missing domain"),
+            "draft_attempts": 2,
+            "max_draft_attempts": 3,
+        }
+        assert should_continue_drafting(state) == NODE_DRAFTING
+
+    @pytest.mark.parametrize(
+        ("draft_attempts", "max_draft_attempts"),
+        [(3, 3), (4, 3), (0, 0), (0, -1), (-1, 3)],
+    )
+    def test_should_continue_drafting_enforces_max_iteration_limit(
+        self,
+        synthetic_lecture: LectureDTC,
+        draft_attempts: int,
+        max_draft_attempts: int,
+    ) -> None:
+        """Exhausted or non-positive iteration budgets exit to compiler without looping."""
+        state: ConspectState = {
+            "lecture": synthetic_lecture,
+            "critique": CritiqueReport(accepted=False, summary="Rejected"),
+            "draft_attempts": draft_attempts,
+            "max_draft_attempts": max_draft_attempts,
+        }
+        assert should_continue_drafting(state) == NODE_COMPILER
+
+    def test_should_continue_drafting_handles_missing_critique_with_budget_guard(
+        self, synthetic_lecture: LectureDTC
+    ) -> None:
+        """Missing critique remains bounded by max_draft_attempts."""
+        within_budget: ConspectState = {
+            "lecture": synthetic_lecture,
+            "critique": None,
+            "draft_attempts": 1,
+            "max_draft_attempts": 2,
+        }
+        at_limit: ConspectState = {
+            "lecture": synthetic_lecture,
+            "critique": None,
+            "draft_attempts": 2,
+            "max_draft_attempts": 2,
+        }
+        assert should_continue_drafting(within_budget) == NODE_DRAFTING
+        assert should_continue_drafting(at_limit) == NODE_COMPILER
 
     def test_route_after_compiler_success_ends(self, synthetic_lecture: LectureDTC) -> None:
         """Successful compilation terminates the graph."""
@@ -369,3 +432,118 @@ class TestConspectGraphTopology:
 
         assert snap_fail.values["status"] == ConspectStatus.FAILED
         assert snap_ok.values["status"] == ConspectStatus.COMPLETED
+
+    @pytest.mark.asyncio
+    async def test_clean_exit_upon_first_pass_approval(self, synthetic_lecture: LectureDTC) -> None:
+        """Verify graph exits drafting-critic loop cleanly immediately upon Critic approval."""
+        drafting_calls = 0
+
+        async def counting_drafting(state: ConspectState) -> dict[str, Any]:
+            nonlocal drafting_calls
+            drafting_calls += 1
+            return {
+                "status": ConspectStatus.DRAFTING,
+                "draft_tex": "\\documentclass{article}\\begin{document}OK\\end{document}",
+                "draft_attempts": state.get("draft_attempts", 0) + 1,
+                "execution_trace": [NODE_DRAFTING],
+            }
+
+        async def approving_critic(state: ConspectState) -> dict[str, Any]:
+            report = CritiqueReport(accepted=True, summary="Clean on first pass.", issues=[])
+            return {
+                "status": ConspectStatus.CRITIQUING,
+                "critique": report,
+                "critique_history": [report],
+                "execution_trace": [NODE_CRITIC],
+            }
+
+        fake_compiler = FakeTexCompiler()
+        graph = build_conspect_graph(
+            drafting_node=counting_drafting,
+            critic_node=approving_critic,
+            tex_compiler=fake_compiler,
+        )
+        initial_state = create_initial_conspect_state(synthetic_lecture, max_draft_attempts=5)
+
+        final_state = await graph.ainvoke(initial_state)
+
+        assert drafting_calls == 1
+        assert final_state["draft_attempts"] == 1
+        assert final_state["critique"] is not None
+        assert final_state["critique"].accepted is True
+        assert final_state["execution_trace"] == [NODE_DRAFTING, NODE_CRITIC, NODE_COMPILER]
+        assert final_state["status"] == ConspectStatus.COMPLETED
+        assert final_state["pdf_bytes"] == MINIMAL_VALID_PDF_BYTES
+        assert fake_compiler.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_clean_exit_upon_approval_after_targeted_revision(
+        self, synthetic_lecture: LectureDTC
+    ) -> None:
+        """Verify Critic feedback reaches Drafting on retry and graph exits cleanly once approved."""
+        observed_feedback: list[str | None] = []
+
+        async def feedback_aware_drafting(state: ConspectState) -> dict[str, Any]:
+            critique = state.get("critique")
+            observed_feedback.append(critique.summary if critique is not None else None)
+            attempt = state.get("draft_attempts", 0) + 1
+            draft = (
+                "\\documentclass{article}\\begin{document}v1_bad\\end{document}"
+                if attempt == 1
+                else "\\documentclass{article}\\begin{document}v2_fixed\\end{document}"
+            )
+            return {
+                "status": ConspectStatus.DRAFTING,
+                "draft_tex": draft,
+                "draft_attempts": attempt,
+                "execution_trace": [NODE_DRAFTING],
+            }
+
+        async def approving_after_fix_critic(state: ConspectState) -> dict[str, Any]:
+            if "v1_bad" in state.get("draft_tex", ""):
+                report = CritiqueReport(
+                    accepted=False,
+                    summary="Fix placeholder formula in v1.",
+                    issues=[
+                        CritiqueIssue(
+                            block_index=0,
+                            category="formula",
+                            description="Replace v1_bad with v2_fixed.",
+                        )
+                    ],
+                )
+            else:
+                report = CritiqueReport(
+                    accepted=True, summary="Approved after revision.", issues=[]
+                )
+            return {
+                "status": ConspectStatus.CRITIQUING,
+                "critique": report,
+                "critique_history": [report],
+                "execution_trace": [NODE_CRITIC],
+            }
+
+        fake_compiler = FakeTexCompiler()
+        graph = build_conspect_graph(
+            drafting_node=feedback_aware_drafting,
+            critic_node=approving_after_fix_critic,
+            tex_compiler=fake_compiler,
+        )
+        initial_state = create_initial_conspect_state(synthetic_lecture, max_draft_attempts=4)
+
+        final_state = await graph.ainvoke(initial_state)
+
+        assert observed_feedback == [None, "Fix placeholder formula in v1."]
+        assert final_state["draft_attempts"] == 2
+        assert final_state["critique"] is not None
+        assert final_state["critique"].accepted is True
+        assert final_state["execution_trace"] == [
+            NODE_DRAFTING,
+            NODE_CRITIC,
+            NODE_DRAFTING,
+            NODE_CRITIC,
+            NODE_COMPILER,
+        ]
+        assert final_state["status"] == ConspectStatus.COMPLETED
+        assert final_state["pdf_bytes"] == MINIMAL_VALID_PDF_BYTES
+        assert fake_compiler.call_count == 1

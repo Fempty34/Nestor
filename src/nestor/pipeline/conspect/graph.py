@@ -43,19 +43,30 @@ def create_memory_checkpointer() -> MemorySaver:
     return MemorySaver(serde=serde)
 
 
-def route_after_critic(state: ConspectState) -> Literal["drafting", "compiler"]:
-    """Route after the Critic node based on acceptance and remaining draft budget."""
+def should_continue_drafting(state: ConspectState) -> Literal["drafting", "compiler"]:
+    """Route after Critic based on acceptance and remaining draft budget.
+
+    Returns ``NODE_COMPILER`` upon Critic approval or once the iteration limit
+    (``max_draft_attempts``) is reached, preventing infinite revision loops.
+    Returns ``NODE_DRAFTING`` when the draft is rejected within budget.
+    """
     critique = state.get("critique")
     if critique is not None and critique.accepted:
         return NODE_COMPILER
 
     draft_attempts = state.get("draft_attempts", 0)
     max_draft_attempts = state.get("max_draft_attempts", DEFAULT_MAX_DRAFT_ATTEMPTS)
+    if max_draft_attempts < 1 or draft_attempts < 0:
+        return NODE_COMPILER
     if draft_attempts < max_draft_attempts:
         return NODE_DRAFTING
 
     # Best-effort fallback: proceed to compilation once the revision budget is exhausted.
     return NODE_COMPILER
+
+
+# Backwards-compatible alias for callers importing the legacy routing name.
+route_after_critic = should_continue_drafting
 
 
 def route_after_compiler(state: ConspectState) -> Literal["patching", "__end__"]:
@@ -239,7 +250,7 @@ def build_conspect_graph(
     builder.add_edge(NODE_DRAFTING, NODE_CRITIC)
     builder.add_conditional_edges(
         NODE_CRITIC,
-        route_after_critic,
+        should_continue_drafting,
         {
             NODE_DRAFTING: NODE_DRAFTING,
             NODE_COMPILER: NODE_COMPILER,
