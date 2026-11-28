@@ -1,0 +1,392 @@
+"""Drafting agent node converting DTC lecture blocks into academic LaTeX drafts."""
+
+import logging
+import re
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from nestor.domain.contracts.dtc import CourseMetadata, DTCBlock, LectureDTC
+from nestor.pipeline.conspect.state import ConspectState, ConspectStatus, CritiqueReport
+from nestor.ports.llm import LlmClient
+
+logger = logging.getLogger(__name__)
+
+DRAFTING_NODE_NAME = "drafting"
+LOW_CONFIDENCE_THRESHOLD = 0.75
+DEFAULT_DRAFTING_TEMPERATURE = 0.2
+
+type DraftingNode = Callable[[ConspectState], Awaitable[dict[str, Any]]]
+
+_THEOREM_LABELS: dict[str, dict[str, str]] = {
+    "ru": {
+        "theorem": "Теорема",
+        "lemma": "Лемма",
+        "proposition": "Утверждение",
+        "corollary": "Следствие",
+        "definition": "Определение",
+        "example": "Пример",
+        "remark": "Замечание",
+    },
+    "en": {
+        "theorem": "Theorem",
+        "lemma": "Lemma",
+        "proposition": "Proposition",
+        "corollary": "Corollary",
+        "definition": "Definition",
+        "example": "Example",
+        "remark": "Remark",
+    },
+}
+
+_LATEX_SPECIAL_CHARS: dict[str, str] = {
+    "\\": r"\textbackslash{}",
+    "&": r"\&",
+    "%": r"\%",
+    "$": r"\$",
+    "#": r"\#",
+    "_": r"\_",
+    "{": r"\{",
+    "}": r"\}",
+    "~": r"\textasciitilde{}",
+    "^": r"\textasciicircum{}",
+}
+
+_MARKDOWN_FENCE_RE = re.compile(
+    r"^\s*```(?:latex|tex)?\s*\n?(.*?)\n?```\s*$",
+    flags=re.DOTALL | re.IGNORECASE,
+)
+
+
+class DraftingError(RuntimeError):
+    """Raised when the Drafting agent fails to produce a usable LaTeX document."""
+
+
+def _normalize_language(language: str) -> str:
+    """Normalize an ISO-639-1 or BCP-47 language tag to its primary subtag."""
+    cleaned = language.strip().lower()
+    if not cleaned:
+        return "en"
+    return cleaned.split("-", 1)[0].split("_", 1)[0]
+
+
+def escape_latex_text(text: str) -> str:
+    """Escape LaTeX special characters inside plain-text metadata strings."""
+    return "".join(_LATEX_SPECIAL_CHARS.get(ch, ch) for ch in text)
+
+
+def build_canonical_preamble(metadata: CourseMetadata) -> str:
+    """Build the canonical Tectonic-compatible XeLaTeX preamble for a lecture.
+
+    Args:
+        metadata: Institutional course and lecture metadata.
+
+    Returns:
+        Complete LaTeX preamble from ``\\documentclass`` through ``\\date{...}``.
+    """
+    lang = _normalize_language(metadata.language)
+    labels = _THEOREM_LABELS.get(lang, _THEOREM_LABELS["en"])
+
+    if lang == "ru":
+        language_setup = (
+            "\\usepackage{fontspec}\n"
+            "\\usepackage{polyglossia}\n"
+            "\\setdefaultlanguage{russian}\n"
+            "\\setotherlanguage{english}\n"
+            "\\setmainfont{CMU Serif}\n"
+            "\\setsansfont{CMU Sans Serif}\n"
+            "\\setmonofont{CMU Typewriter Text}"
+        )
+    else:
+        language_setup = (
+            "\\usepackage{fontspec}\n\\usepackage{polyglossia}\n\\setdefaultlanguage{english}"
+        )
+
+    course_title = escape_latex_text(metadata.course_title)
+    if metadata.lecture_title:
+        lecture_title = escape_latex_text(metadata.lecture_title)
+        if metadata.lecture_number is not None:
+            full_title = f"{course_title} --- Lecture {metadata.lecture_number}: {lecture_title}"
+            if lang == "ru":
+                full_title = f"{course_title} --- Лекция {metadata.lecture_number}: {lecture_title}"
+        else:
+            full_title = f"{course_title} --- {lecture_title}"
+    elif metadata.lecture_number is not None:
+        full_title = (
+            f"{course_title} --- Лекция {metadata.lecture_number}"
+            if lang == "ru"
+            else f"{course_title} --- Lecture {metadata.lecture_number}"
+        )
+    else:
+        full_title = course_title
+
+    author = escape_latex_text(metadata.lecturer) if metadata.lecturer else ""
+    date_str = metadata.recorded_date.isoformat() if metadata.recorded_date else ""
+
+    return (
+        "\\documentclass[11pt,a4paper]{article}\n\n"
+        "% --- Core math & layout packages (Tectonic / XeTeX native UTF-8) ---\n"
+        "\\usepackage{amsmath,amssymb,amsthm,mathtools}\n"
+        "\\usepackage{geometry}\n"
+        "\\geometry{margin=2.5cm}\n"
+        f"{language_setup}\n"
+        "\\usepackage[hidelinks]{hyperref}\n\n"
+        "% --- Canonical academic theorem environments ---\n"
+        "\\theoremstyle{plain}\n"
+        f"\\newtheorem{{theorem}}{{{labels['theorem']}}}[section]\n"
+        f"\\newtheorem{{lemma}}[theorem]{{{labels['lemma']}}}\n"
+        f"\\newtheorem{{proposition}}[theorem]{{{labels['proposition']}}}\n"
+        f"\\newtheorem{{corollary}}[theorem]{{{labels['corollary']}}}\n\n"
+        "\\theoremstyle{definition}\n"
+        f"\\newtheorem{{definition}}[theorem]{{{labels['definition']}}}\n"
+        f"\\newtheorem{{example}}[theorem]{{{labels['example']}}}\n\n"
+        "\\theoremstyle{remark}\n"
+        f"\\newtheorem{{remark}}[theorem]{{{labels['remark']}}}\n\n"
+        "% --- Document metadata ---\n"
+        f"\\title{{{full_title}}}\n"
+        f"\\author{{{author}}}\n"
+        f"\\date{{{date_str}}}"
+    )
+
+
+def build_drafting_system_prompt(language: str) -> str:
+    """Build the system instruction governing textbook style and Tectonic rules.
+
+    Args:
+        language: Primary lecture language code (e.g. 'ru', 'en').
+
+    Returns:
+        Detailed system prompt for the Drafting LLM call.
+    """
+    lang = _normalize_language(language)
+    prose_lang = "Russian" if lang == "ru" else f"the lecture language ('{lang}')"
+
+    return f"""\
+You are an expert STEM textbook author and academic LaTeX typesetter.
+Your task is to transform time-coded lecture blocks (DTC: synchronized blackboard notes and spoken explanations) into a complete, self-contained, Tectonic-compilable LaTeX document written in {prose_lang}.
+
+### 1. Output Contract
+- Emit a COMPLETE `.tex` file starting with `\\documentclass[11pt,a4paper]{{article}}` and ending with `\\end{{document}}`.
+- Reproduce the canonical preamble blueprint provided in the user prompt verbatim (including packages, `polyglossia`/`fontspec` setup, `\\newtheorem` declarations, and metadata).
+- Inside `\\begin{{document}} ... \\end{{document}}`, start with `\\maketitle` and organize the lecture into textbook-grade sections.
+
+### 2. Textbook Chapter Conventions
+- Write cohesive, rigorous academic prose rather than a raw transcript or bullet-point list of timestamps.
+- Group related blocks into logical `\\section{{...}}` and `\\subsection{{...}}` units with meaningful descriptive titles.
+- Open with a short introductory paragraph framing the lecture's motivation and main goals, and connect transitions smoothly between definitions, theorems, proofs, and examples.
+- Merge spoken clarifications (`Speech`) with blackboard derivations (`Board`) while stripping conversational fillers and keeping consistent mathematical notation throughout.
+
+### 3. Theorem, Proof, and Math Environment Rules
+- Use ONLY the canonical `amsthm` environments declared in the preamble: `definition`, `theorem`, `lemma`, `proposition`, `corollary`, `example`, `remark`, and `proof`.
+- Assign optional titles when helpful (e.g. `\\begin{{theorem}}[Squeeze Theorem]`) and semantic labels (`\\label{{thm:...}}`, `\\label{{def:...}}`, `\\label{{eq:...}}`) for cross-references via `\\ref` or `\\eqref`.
+- Pair every proved statement with `\\begin{{proof}} ... \\end{{proof}}`, preserving all logical hypotheses and steps from the lecture.
+- Format inline mathematics with `$...$` and displayed mathematics with `\\[...\\]`, `equation`, `align`, `align*`, `gather`, or `cases`.
+- Use standard LaTeX math commands (`\\lim`, `\\sin`, `\\cos`, `\\frac`, `\\mathbb`, `\\mathrm`, `\\text`) instead of raw Unicode math glyphs.
+
+### 4. Strict Prohibitions (MUST NOT)
+- Do NOT emit legacy `pdflatex` encoding packages such as `\\usepackage[utf8]{{inputenc}}`, `\\usepackage[T1]{{fontenc}}`, or `\\usepackage[T2A]{{fontenc}}`. The target compiler is Tectonic (XeTeX-based, native UTF-8).
+- Do NOT invent custom theorem environments, non-standard macros, or inconsistent heading/theorem styles that diverge from the canonical preamble.
+- Do NOT wrap the response in Markdown code fences (such as ```latex or ```) and do NOT add commentary before `\\documentclass` or after `\\end{{document}}`.
+- Do NOT fabricate or hallucinate missing formulas, hypotheses, or proof steps not grounded in the DTC blocks. For blocks marked `[LOW CONFIDENCE]`, retain only verifiable statements and add a `% TODO: verify low-confidence block #<index>` comment where details are uncertain.
+"""
+
+
+def _format_single_block(block: DTCBlock) -> str:
+    """Format an individual DTCBlock for inclusion in the drafting prompt."""
+    flags: list[str] = [f"confidence={block.metadata.confidence:.2f}"]
+    if block.metadata.has_formula:
+        flags.append("has_formula=true")
+    if block.metadata.confidence < LOW_CONFIDENCE_THRESHOLD:
+        flags.append("LOW CONFIDENCE")
+
+    header = f"[Block #{block.index} | {block.time_range.formatted_range} | {', '.join(flags)}]"
+    board = block.board_content.strip() or "(none)"
+    speech = block.lector_speech.strip() or "(none)"
+
+    return f"{header}\nBoard: {board}\nSpeech: {speech}"
+
+
+def format_dtc_blocks_for_prompt(lecture: LectureDTC) -> str:
+    """Serialize all chronological DTC blocks in a lecture into prompt text."""
+    return "\n\n".join(_format_single_block(block) for block in lecture.blocks)
+
+
+def _format_critique_section(critique: CritiqueReport, previous_draft: str) -> str:
+    """Format Critic feedback and prior draft for a targeted revision pass."""
+    lines: list[str] = [
+        "### Revision Feedback from Critic Agent",
+        f"Overall assessment: {critique.summary or 'Revision required.'}",
+    ]
+    if critique.issues:
+        lines.append("Issues to fix:")
+        for idx, issue in enumerate(critique.issues, start=1):
+            block_ref = (
+                f"Block #{issue.block_index}" if issue.block_index is not None else "General"
+            )
+            entry = (
+                f"{idx}. [{issue.severity.value.upper()}] ({issue.category}, {block_ref}) "
+                f"{issue.description}"
+            )
+            if issue.suggestion:
+                entry += f" | Suggestion: {issue.suggestion}"
+            lines.append(entry)
+
+    if previous_draft.strip():
+        lines.append("\nPrevious LaTeX draft to revise:")
+        lines.append(previous_draft.strip())
+
+    lines.append(
+        "\nInstruction: Produce a revised complete `.tex` document resolving every issue above "
+        "while preserving verified formulas, sections, and the canonical preamble."
+    )
+    return "\n".join(lines)
+
+
+def build_drafting_user_prompt(
+    lecture: LectureDTC,
+    *,
+    critique: CritiqueReport | None = None,
+    previous_draft: str = "",
+) -> str:
+    """Build the full user prompt containing metadata, preamble blueprint, and DTC blocks.
+
+    Args:
+        lecture: Canonical DTC lecture payload.
+        critique: Optional unaccepted CritiqueReport triggering a revision pass.
+        previous_draft: Prior LaTeX draft used as reference during revision.
+
+    Returns:
+        Formatted user prompt ready for ``LlmClient.generate``.
+    """
+    meta = lecture.course_metadata
+    canonical_preamble = build_canonical_preamble(meta)
+    serialized_blocks = format_dtc_blocks_for_prompt(lecture)
+
+    metadata_lines = [
+        f"- Course ID: {meta.course_id}",
+        f"- Course Title: {meta.course_title}",
+        f"- Lecture Number: {meta.lecture_number if meta.lecture_number is not None else 'N/A'}",
+        f"- Lecture Title: {meta.lecture_title or 'N/A'}",
+        f"- Lecturer: {meta.lecturer or 'N/A'}",
+        f"- Recorded Date: {meta.recorded_date.isoformat() if meta.recorded_date else 'N/A'}",
+        f"- Language: {meta.language}",
+    ]
+
+    sections: list[str] = [
+        "### Course & Lecture Metadata\n" + "\n".join(metadata_lines),
+        "### Required Canonical Preamble Blueprint (Tectonic / XeTeX)\n" + canonical_preamble,
+        f"### Chronological DTC Lecture Blocks ({len(lecture.blocks)} total)\n{serialized_blocks}",
+    ]
+
+    if critique is not None and not critique.accepted:
+        sections.append(_format_critique_section(critique, previous_draft))
+    else:
+        sections.append(
+            "### Generation Task\n"
+            "Generate the complete `.tex` document now, following the canonical preamble "
+            "blueprint and textbook structural conventions."
+        )
+
+    return "\n\n".join(sections)
+
+
+def normalize_generated_latex(raw_content: str, metadata: CourseMetadata) -> str:
+    """Clean LLM output into a complete compilable LaTeX document.
+
+    Strips accidental Markdown fences and stray prose outside ``\\documentclass`` /
+    ``\\end{document}``. If the model emitted only body sections without a preamble,
+    wraps them in the canonical preamble and document environment as a fallback.
+
+    Args:
+        raw_content: Raw string returned by the LLM client.
+        metadata: Course metadata used if fallback preamble wrapping is needed.
+
+    Returns:
+        Normalized LaTeX document string ending with a trailing newline.
+
+    Raises:
+        DraftingError: If the model output is empty after stripping whitespace/fences.
+    """
+    cleaned = raw_content.strip()
+    fence_match = _MARKDOWN_FENCE_RE.match(cleaned)
+    if fence_match is not None:
+        cleaned = fence_match.group(1).strip()
+
+    if not cleaned:
+        msg = "Drafting LLM returned an empty LaTeX completion."
+        raise DraftingError(msg)
+
+    docclass_idx = cleaned.find(r"\documentclass")
+    if docclass_idx != -1:
+        cleaned = cleaned[docclass_idx:]
+        end_doc_idx = cleaned.rfind(r"\end{document}")
+        if end_doc_idx != -1:
+            cleaned = cleaned[: end_doc_idx + len(r"\end{document}")]
+        elif r"\begin{document}" in cleaned:
+            cleaned = f"{cleaned}\n\\end{{document}}"
+        return f"{cleaned.strip()}\n"
+
+    preamble = build_canonical_preamble(metadata)
+    return f"{preamble}\n\n\\begin{{document}}\n\\maketitle\n\n{cleaned}\n\n\\end{{document}}\n"
+
+
+def create_drafting_node(
+    llm_client: LlmClient,
+    *,
+    model: str | None = None,
+    temperature: float = DEFAULT_DRAFTING_TEMPERATURE,
+    max_tokens: int | None = None,
+) -> DraftingNode:
+    """Create a LangGraph Drafting node backed by an LlmClient port.
+
+    Args:
+        llm_client: Abstract LLM client used to synthesize LaTeX chapters.
+        model: Optional model identifier override forwarded to ``llm_client.generate``.
+        temperature: Sampling temperature for LaTeX drafting.
+        max_tokens: Optional completion token cap.
+
+    Returns:
+        Async node callable compatible with ``ConspectState`` and ``build_conspect_graph``.
+    """
+
+    async def drafting_node(state: ConspectState) -> dict[str, Any]:
+        lecture = state["lecture"]
+        critique = state.get("critique")
+        previous_draft = state.get("draft_tex", "")
+        draft_attempts = state.get("draft_attempts", 0)
+
+        active_critique = critique if (critique is not None and not critique.accepted) else None
+        is_revision = active_critique is not None
+
+        system_instruction = build_drafting_system_prompt(lecture.course_metadata.language)
+        prompt = build_drafting_user_prompt(
+            lecture,
+            critique=active_critique,
+            previous_draft=previous_draft,
+        )
+
+        logger.info(
+            "Running Drafting node for course '%s' (attempt #%d, revision=%s, blocks=%d)",
+            lecture.course_metadata.course_id,
+            draft_attempts + 1,
+            is_revision,
+            len(lecture.blocks),
+        )
+
+        response = await llm_client.generate(
+            prompt,
+            system_instruction=system_instruction,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+
+        draft_tex = normalize_generated_latex(response.content, lecture.course_metadata)
+
+        return {
+            "status": ConspectStatus.DRAFTING,
+            "draft_tex": draft_tex,
+            "draft_attempts": draft_attempts + 1,
+            "execution_trace": [DRAFTING_NODE_NAME],
+        }
+
+    return drafting_node
