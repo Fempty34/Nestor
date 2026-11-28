@@ -112,7 +112,9 @@ For local development and deterministic testing, `create_memory_checkpointer()` 
 
 ## Ports & Adapters Isolation (Offline Verification)
 
-All external dependencies sit behind `typing.Protocol` ports:
+All external dependencies and delivery channels sit outside the core contours:
+
+### Outbound Adapters (`src/nestor/ports/` -> `src/nestor/adapters/outbound/`)
 
 | Contour | Port (`src/nestor/ports/`) | Production Adapter (`src/nestor/adapters/outbound/`) | Deterministic Test Adapter |
 | :--- | :--- | :--- | :--- |
@@ -120,6 +122,13 @@ All external dependencies sit behind `typing.Protocol` ports:
 | LaTeX Engine | `TexCompiler` | `TectonicCompiler` (`--untrusted` sandbox) | `FakeTexCompiler` |
 | Audio / Video | `AudioProcessor`, `VideoProcessor` | `FFmpegAudioProcessor`, `FFmpegVideoProcessor` | `FakeAudioProcessor`, `FakeVideoProcessor` |
 | Multimodal OCR | `MultimodalBatchExtractor` | `GeminiMultimodalBatchExtractor` | `FakeMultimodalBatchExtractor` |
+
+### Optional Inbound Delivery Adapters (`src/nestor/adapters/inbound/`)
+
+The core pipeline (`nestor.domain`, `nestor.ports`, `nestor.pipeline`, `nestor.core`) has **zero** runtime or import dependencies on any web framework. Inbound channels act strictly as optional driving adapters:
+
+- **Web HTTP Adapter (`src/nestor/adapters/inbound/web/`):** Optional FastAPI delivery layer packaged under `[project.optional-dependencies].web` (`pip install nestor[web]`). Provides `create_app`, `NESTOR_WEB_*` `pydantic-settings` configuration, structured `request_id` logging, `CORS` + `RequestIdMiddleware`, and the `/health` probe. See [ADR-001](../decisions/001-optional-web-adapter.md).
+- **CLI Adapter (`src/nestor/adapters/inbound/cli/`):** Headless command-line entrypoint for local and batch runs without HTTP dependencies.
 
 Because `build_conspect_graph` accepts per-role `LlmClient` ports (`llm_client`, `critic_llm_client`, `patcher_llm_client`) and `tex_compiler`, `tests/e2e/test_conspect_pipeline.py` exercises the real prompt builders, output normalizers, Pydantic validation, LangGraph routing functions, and `MemorySaver` checkpointer completely offline across green-path, Critic rejection, compiler recovery, combined recovery, and budget-exhaustion scenarios.
 
