@@ -13,6 +13,8 @@ from nestor.pipeline.conspect.graph import (
     NODE_DRAFTING,
     NODE_PATCHING,
     build_conspect_graph,
+    compile_tex_node,
+    create_compile_tex_node,
     create_memory_checkpointer,
     route_after_compiler,
     route_after_critic,
@@ -25,7 +27,7 @@ from nestor.pipeline.conspect.state import (
     CritiqueReport,
     create_initial_conspect_state,
 )
-from nestor.ports.compiler import CompilationResult
+from nestor.ports.compiler import CompilationResult, LatexErrorKind, TexNotFoundError
 
 
 class TestConspectRouting:
@@ -547,3 +549,117 @@ class TestConspectGraphTopology:
         assert final_state["status"] == ConspectStatus.COMPLETED
         assert final_state["pdf_bytes"] == MINIMAL_VALID_PDF_BYTES
         assert fake_compiler.call_count == 1
+
+
+class TestCompileTexNode:
+    """Direct unit tests for compile_tex_node and create_compile_tex_node."""
+
+    @pytest.mark.asyncio
+    async def test_compile_tex_node_returns_completed_on_success(
+        self, synthetic_lecture: LectureDTC
+    ) -> None:
+        """Verify compile_tex_node stores pdf_bytes and clears errors on valid PDF."""
+        fake_compiler = FakeTexCompiler()
+        node = create_compile_tex_node(
+            fake_compiler,
+            output_filename="lecture_01.pdf",
+            timeout=15.0,
+        )
+        state: ConspectState = {
+            "lecture": synthetic_lecture,
+            "draft_tex": "\\documentclass{article}\\begin{document}OK\\end{document}",
+            "patch_attempts": 1,
+            "max_patch_attempts": 3,
+        }
+
+        update = await node(state)
+
+        assert update["status"] == ConspectStatus.COMPLETED
+        assert update["pdf_bytes"] == MINIMAL_VALID_PDF_BYTES
+        assert update["compiler_errors"] == []
+        assert update["error_message"] is None
+        assert update["execution_trace"] == [NODE_COMPILER]
+        assert fake_compiler.last_call is not None
+        assert fake_compiler.last_call.output_filename == "lecture_01.pdf"
+        assert fake_compiler.last_call.timeout == 15.0
+
+    @pytest.mark.asyncio
+    async def test_compile_tex_node_marks_compiling_when_patch_budget_remains(
+        self, synthetic_lecture: LectureDTC
+    ) -> None:
+        """Verify compile_tex_node exposes structured errors for Patching within budget."""
+        fake_compiler = FakeTexCompiler()
+        fake_compiler.enqueue_syntax_error(
+            message="Missing $ inserted.",
+            line=7,
+            kind=LatexErrorKind.MISSING_DELIMITER,
+        )
+        state: ConspectState = {
+            "lecture": synthetic_lecture,
+            "draft_tex": "\\documentclass{article}\\begin{document}x_1\\end{document}",
+            "patch_attempts": 0,
+            "max_patch_attempts": 3,
+        }
+
+        update = await compile_tex_node(state, tex_compiler=fake_compiler)
+
+        assert update["status"] == ConspectStatus.COMPILING
+        assert update["pdf_bytes"] is None
+        assert len(update["compiler_errors"]) == 1
+        assert update["compiler_errors"][0].line == 7
+        assert update["error_message"] is None
+        assert update["execution_trace"] == [NODE_COMPILER]
+
+    @pytest.mark.asyncio
+    async def test_compile_tex_node_marks_failed_when_patch_budget_exhausted(
+        self, synthetic_lecture: LectureDTC
+    ) -> None:
+        """Verify compile_tex_node sets FAILED and error_message once budget is exhausted."""
+        fake_compiler = FakeTexCompiler()
+        fake_compiler.enqueue_syntax_error(line=3)
+        state: ConspectState = {
+            "lecture": synthetic_lecture,
+            "draft_tex": "\\documentclass{article}\\begin{document}\\bad\\end{document}",
+            "patch_attempts": 2,
+            "max_patch_attempts": 2,
+        }
+
+        update = await compile_tex_node(state, tex_compiler=fake_compiler)
+
+        assert update["status"] == ConspectStatus.FAILED
+        assert update["pdf_bytes"] is None
+        assert update["error_message"] == "LaTeX compilation failed after 2 patch attempt(s)."
+
+    @pytest.mark.asyncio
+    async def test_compile_tex_node_propagates_missing_binary_error(
+        self, synthetic_lecture: LectureDTC
+    ) -> None:
+        """Verify infrastructure errors such as TexNotFoundError propagate loudly."""
+        fake_compiler = FakeTexCompiler(error_to_raise=TexNotFoundError("tectonic missing"))
+        state: ConspectState = {
+            "lecture": synthetic_lecture,
+            "draft_tex": "\\documentclass{article}\\begin{document}OK\\end{document}",
+        }
+
+        with pytest.raises(TexNotFoundError, match="tectonic missing"):
+            await compile_tex_node(state, tex_compiler=fake_compiler)
+
+    @pytest.mark.asyncio
+    async def test_compile_tex_node_stub_mode_handles_empty_and_non_empty_tex(
+        self, synthetic_lecture: LectureDTC
+    ) -> None:
+        """Verify compile_tex_node works directly as a stub node when tex_compiler is None."""
+        empty_update = await compile_tex_node(
+            create_initial_conspect_state(synthetic_lecture, max_patch_attempts=0)
+        )
+        assert empty_update["status"] == ConspectStatus.FAILED
+        assert empty_update["pdf_bytes"] is None
+
+        ok_update = await compile_tex_node(
+            {
+                "lecture": synthetic_lecture,
+                "draft_tex": "\\documentclass{article}\\begin{document}Hi\\end{document}",
+            }
+        )
+        assert ok_update["status"] == ConspectStatus.COMPLETED
+        assert ok_update["pdf_bytes"] == b"%PDF-1.4\n%%EOF"
