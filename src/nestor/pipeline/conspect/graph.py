@@ -9,6 +9,7 @@ from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
+from nestor.pipeline.conspect.nodes.critic import create_critic_node
 from nestor.pipeline.conspect.nodes.drafting import create_drafting_node
 from nestor.pipeline.conspect.state import (
     CHECKPOINT_ALLOWED_TYPES,
@@ -179,6 +180,7 @@ def build_conspect_graph(
     compiler_node: ConspectNode | None = None,
     patching_node: ConspectNode | None = None,
     llm_client: LlmClient | None = None,
+    critic_llm_client: LlmClient | None = None,
     tex_compiler: TexCompiler | None = None,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
     use_memory_checkpointer: bool = False,
@@ -194,7 +196,9 @@ def build_conspect_graph(
         critic_node: Optional custom Critic node implementation.
         compiler_node: Optional custom Compiler node implementation.
         patching_node: Optional custom Patching node implementation.
-        llm_client: Optional LlmClient port used to build the default Drafting node.
+        llm_client: Optional LlmClient port used to build the default Drafting node
+            (and Critic node when ``critic_llm_client`` is not specified).
+        critic_llm_client: Optional dedicated LlmClient port for the default Critic node.
         tex_compiler: Optional TexCompiler port used by the default compiler node.
         checkpointer: Explicit LangGraph checkpointer instance (e.g. PostgresSaver).
         use_memory_checkpointer: When True and checkpointer is None, attaches a new
@@ -215,13 +219,19 @@ def build_conspect_graph(
         or (create_drafting_node(llm_client) if llm_client is not None else None)
         or _default_drafting_node
     )
+    effective_critic_llm = critic_llm_client or llm_client
+    resolved_critic = (
+        critic_node
+        or (create_critic_node(effective_critic_llm) if effective_critic_llm is not None else None)
+        or _default_critic_node
+    )
     resolved_compiler = compiler_node or _make_default_compiler_node(tex_compiler)
 
     builder: StateGraph[ConspectState, Any, ConspectState, ConspectState] = StateGraph(
         ConspectState
     )
     builder.add_node(NODE_DRAFTING, resolved_drafting)
-    builder.add_node(NODE_CRITIC, critic_node or _default_critic_node)
+    builder.add_node(NODE_CRITIC, resolved_critic)
     builder.add_node(NODE_COMPILER, resolved_compiler)
     builder.add_node(NODE_PATCHING, patching_node or _default_patching_node)
 

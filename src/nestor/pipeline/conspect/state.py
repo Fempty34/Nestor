@@ -2,9 +2,9 @@
 
 import operator
 from enum import StrEnum
-from typing import Annotated, Any, NotRequired, Required, TypedDict
+from typing import Annotated, Any, NotRequired, Required, Self, TypedDict
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from nestor.domain.contracts.dtc import (
     CourseMetadata,
@@ -45,13 +45,27 @@ class CritiqueIssue(BaseModel):
         ge=0,
         description="Optional 0-based DTC block index associated with this issue.",
     )
+    line: int | None = Field(
+        default=None,
+        ge=1,
+        description="Optional 1-based start line number in the LaTeX draft.",
+    )
+    end_line: int | None = Field(
+        default=None,
+        ge=1,
+        description="Optional 1-based end line number for multi-line LaTeX spans.",
+    )
+    excerpt: str | None = Field(
+        default=None,
+        description="Optional verbatim LaTeX snippet from the flagged line(s).",
+    )
     severity: CritiqueSeverity = Field(
         default=CritiqueSeverity.ERROR,
         description="Whether this issue blocks acceptance or is advisory.",
     )
     category: str = Field(
         min_length=1,
-        description="Issue category (e.g. 'formula', 'proof', 'terminology', 'omission').",
+        description="Issue category (e.g. 'formula', 'hallucination', 'logic', 'proof', 'omission').",
     )
     description: str = Field(
         min_length=1,
@@ -61,6 +75,17 @@ class CritiqueIssue(BaseModel):
         default=None,
         description="Actionable guidance for the Drafting agent to resolve the issue.",
     )
+
+    @model_validator(mode="after")
+    def validate_line_span(self) -> Self:
+        """Ensure line-level span bounds are consistent when provided."""
+        if self.end_line is not None and self.line is None:
+            msg = "end_line requires line to be specified."
+            raise ValueError(msg)
+        if self.line is not None and self.end_line is not None and self.end_line < self.line:
+            msg = f"end_line ({self.end_line}) must be >= line ({self.line})."
+            raise ValueError(msg)
+        return self
 
 
 class CritiqueReport(BaseModel):

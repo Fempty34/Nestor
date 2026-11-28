@@ -1,5 +1,17 @@
 """Agent node implementations for the conspect generation contour."""
 
+from nestor.pipeline.conspect.nodes.critic import (
+    CRITIC_CATEGORIES,
+    CRITIC_NODE_NAME,
+    DEFAULT_CRITIC_TEMPERATURE,
+    CriticError,
+    CriticNode,
+    build_critic_system_prompt,
+    build_critic_user_prompt,
+    create_critic_node,
+    format_numbered_latex,
+    normalize_critique_report,
+)
 from nestor.pipeline.conspect.nodes.drafting import (
     DEFAULT_DRAFTING_TEMPERATURE,
     DRAFTING_NODE_NAME,
@@ -16,16 +28,26 @@ from nestor.pipeline.conspect.nodes.drafting import (
 )
 
 __all__ = [
+    "CRITIC_CATEGORIES",
+    "CRITIC_NODE_NAME",
+    "DEFAULT_CRITIC_TEMPERATURE",
     "DEFAULT_DRAFTING_TEMPERATURE",
     "DRAFTING_NODE_NAME",
     "LOW_CONFIDENCE_THRESHOLD",
+    "CriticError",
+    "CriticNode",
     "DraftingError",
     "DraftingNode",
     "build_canonical_preamble",
+    "build_critic_system_prompt",
+    "build_critic_user_prompt",
     "build_drafting_system_prompt",
     "build_drafting_user_prompt",
+    "create_critic_node",
     "create_drafting_node",
     "escape_latex_text",
     "format_dtc_blocks_for_prompt",
+    "format_numbered_latex",
+    "normalize_critique_report",
     "normalize_generated_latex",
 ]

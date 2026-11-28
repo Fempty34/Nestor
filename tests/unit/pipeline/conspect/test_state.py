@@ -69,6 +69,9 @@ class TestCritiqueModels:
         """Verify valid CritiqueReport construction and immutability."""
         issue = CritiqueIssue(
             block_index=0,
+            line=12,
+            end_line=14,
+            excerpt=r"\lim_{x \to 0} \frac{\sin x}{x} = 0",
             severity=CritiqueSeverity.ERROR,
             category="formula",
             description="Missing limit condition in proof step.",
@@ -83,9 +86,23 @@ class TestCritiqueModels:
         assert report.accepted is False
         assert len(report.issues) == 1
         assert report.issues[0].category == "formula"
+        assert report.issues[0].line == 12
+        assert report.issues[0].end_line == 14
+        assert report.issues[0].excerpt == r"\lim_{x \to 0} \frac{\sin x}{x} = 0"
 
         with pytest.raises(ValidationError):
             report.accepted = True  # type: ignore[misc]
+
+    def test_critique_issue_rejects_invalid_line_spans(self) -> None:
+        """Verify invalid 1-based line numbers and inverted spans are rejected."""
+        with pytest.raises(ValidationError):
+            CritiqueIssue(category="formula", description="Bad line.", line=0)
+
+        with pytest.raises(ValidationError):
+            CritiqueIssue(category="formula", description="Orphan end_line.", end_line=5)
+
+        with pytest.raises(ValidationError):
+            CritiqueIssue(category="formula", description="Inverted span.", line=10, end_line=8)
 
     def test_critique_issue_forbids_extra_fields(self) -> None:
         """Verify extra fields are forbidden on CritiqueIssue."""

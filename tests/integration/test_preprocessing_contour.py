@@ -263,7 +263,7 @@ class TestPreprocessingEdgeCases:
 
         assert result.telemetry.batch_count == 3
         assert len(extractor.call_history) == 3
-        
+
         assert extractor.call_history[2].audio_path is not None
         assert len(extractor.call_history[2].frame_paths) == 0
 
@@ -280,7 +280,6 @@ class TestPreprocessingEdgeCases:
                 lector_speech="Уравнение окружности.",
                 metadata=DTCBlockMetadata(confidence=0.9, has_formula=True),
             ),
-            
             DTCBlock(
                 index=1,
                 time_range=TimeRange(start=5.0, end=15.0),

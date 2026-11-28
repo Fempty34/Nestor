@@ -202,6 +202,35 @@ class TestPreambleAndPrompts:
         assert "Previous LaTeX draft to revise:" in prompt
         assert r"\section{First Remarkable Limit}" in prompt
 
+    def test_build_drafting_user_prompt_includes_line_locations_when_present(
+        self, synthetic_lecture: LectureDTC
+    ) -> None:
+        """Verify line-level Critic locations and excerpts are forwarded to Drafting."""
+        critique = CritiqueReport(
+            accepted=False,
+            summary="Sign error in display equation.",
+            issues=[
+                CritiqueIssue(
+                    block_index=0,
+                    line=9,
+                    end_line=10,
+                    excerpt=r"\lim_{x \to 0} \frac{\sin x}{x} = -1",
+                    severity=CritiqueSeverity.ERROR,
+                    category="formula",
+                    description="Wrong limit value.",
+                    suggestion="Change -1 to 1.",
+                )
+            ],
+        )
+        prompt = build_drafting_user_prompt(
+            synthetic_lecture,
+            critique=critique,
+            previous_draft=_make_full_tex_document(),
+        )
+
+        assert "[ERROR] (formula, Block #0, Lines 9-10)" in prompt
+        assert r"Excerpt: \lim_{x \to 0} \frac{\sin x}{x} = -1" in prompt
+
 
 class TestNormalizeGeneratedLatex:
     """Tests for post-processing and fallback wrapping of LLM LaTeX outputs."""
