@@ -222,10 +222,18 @@ def _format_critique_section(critique: CritiqueReport, previous_draft: str) -> s
             block_ref = (
                 f"Block #{issue.block_index}" if issue.block_index is not None else "General"
             )
+            context_parts = [issue.category, block_ref]
+            if issue.line is not None:
+                if issue.end_line is not None and issue.end_line > issue.line:
+                    context_parts.append(f"Lines {issue.line}-{issue.end_line}")
+                else:
+                    context_parts.append(f"Line {issue.line}")
             entry = (
-                f"{idx}. [{issue.severity.value.upper()}] ({issue.category}, {block_ref}) "
+                f"{idx}. [{issue.severity.value.upper()}] ({', '.join(context_parts)}) "
                 f"{issue.description}"
             )
+            if issue.excerpt:
+                entry += f" | Excerpt: {issue.excerpt}"
             if issue.suggestion:
                 entry += f" | Suggestion: {issue.suggestion}"
             lines.append(entry)

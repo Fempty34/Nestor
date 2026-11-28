@@ -13,6 +13,7 @@ from nestor.pipeline.conspect.graph import (
     route_after_compiler,
     route_after_critic,
 )
+from nestor.pipeline.conspect.nodes.critic import CriticError, create_critic_node
 from nestor.pipeline.conspect.nodes.drafting import DraftingError, create_drafting_node
 from nestor.pipeline.conspect.state import (
     CHECKPOINT_ALLOWED_TYPES,
@@ -35,11 +36,13 @@ __all__ = [
     "ConspectNode",
     "ConspectState",
     "ConspectStatus",
+    "CriticError",
     "CritiqueIssue",
     "CritiqueReport",
     "CritiqueSeverity",
     "DraftingError",
     "build_conspect_graph",
+    "create_critic_node",
     "create_drafting_node",
     "create_initial_conspect_state",
     "create_memory_checkpointer",
