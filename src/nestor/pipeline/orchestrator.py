@@ -25,8 +25,10 @@ from nestor.pipeline.conspect.state import (
     CritiqueReport,
     create_initial_conspect_state,
 )
+from nestor.pipeline.events import PipelineEventObserver
 from nestor.pipeline.preprocessing import LecturePreprocessor
 from nestor.pipeline.session import (
+    _UNSET,
     InvalidStateTransitionError,
     SessionAlreadyRunningError,
     SessionManager,
@@ -37,6 +39,8 @@ from nestor.ports.compiler import LatexError, TexCompiler
 from nestor.ports.llm import LlmClient
 
 logger = logging.getLogger(__name__)
+
+_ADDITIVE_STATE_KEYS: frozenset[str] = frozenset({"execution_trace", "critique_history"})
 
 
 class HitlPolicy(BaseModel):
@@ -104,6 +108,7 @@ class PipelineOrchestrator:
         checkpointer: BaseCheckpointSaver[Any] | None = None,
         default_hitl_policy: HitlPolicy | None = None,
         max_concurrent_tasks: int | None = None,
+        event_observer: PipelineEventObserver | None = None,
     ) -> None:
         if conspect_graph is not None and any(
             arg is not None
@@ -134,6 +139,19 @@ class PipelineOrchestrator:
             use_memory_checkpointer=checkpointer is None,
         )
         self._tasks: dict[str, asyncio.Task[TaskSession]] = {}
+        self._observers: list[PipelineEventObserver] = []
+        if event_observer is not None:
+            self._observers.append(event_observer)
+
+    def add_observer(self, observer: PipelineEventObserver) -> None:
+        """Register an event observer if not already attached."""
+        if observer not in self._observers:
+            self._observers.append(observer)
+
+    def remove_observer(self, observer: PipelineEventObserver) -> None:
+        """Detach a previously registered event observer."""
+        with contextlib.suppress(ValueError):
+            self._observers.remove(observer)
 
     @property
     def active_task_count(self) -> int:
@@ -166,6 +184,7 @@ class PipelineOrchestrator:
             video_path=resolved_video_path,
             course_metadata=course_metadata,
         )
+        await self._notify_session_transition(session)
 
         self._spawn_task(
             session.session_id,
@@ -201,6 +220,7 @@ class PipelineOrchestrator:
             course_metadata=lecture.course_metadata,
             lecture=lecture,
         )
+        await self._notify_session_transition(session)
 
         self._spawn_task(
             session.session_id,
@@ -273,7 +293,7 @@ class PipelineOrchestrator:
         reason: str = "Paused for Human-in-the-Loop review",
     ) -> TaskSession:
         """Transition an active PREPROCESSING or AGENT_LOOP session into HITL_PAUSE."""
-        return await self.session_manager.transition(
+        return await self._transition(
             session_id,
             SessionStatus.HITL_PAUSE,
             reason=reason,
@@ -307,7 +327,7 @@ class PipelineOrchestrator:
 
         if not approved:
             rejection_reason = reason or "Rejected during Human-in-the-Loop review."
-            return await self.session_manager.transition(
+            return await self._transition(
                 session_id,
                 SessionStatus.FAILED,
                 reason=rejection_reason,
@@ -321,14 +341,14 @@ class PipelineOrchestrator:
         if session.conspect_status is None and session.draft_tex is None and not pending_nodes:
             if session.lecture is None:
                 msg = f"Session '{session_id}' has no LectureDTC payload to resume."
-                return await self.session_manager.transition(
+                return await self._transition(
                     session_id,
                     SessionStatus.FAILED,
                     reason="Missing LectureDTC payload on HITL resume",
                     error_message=msg,
                 )
 
-            await self.session_manager.transition(
+            await self._transition(
                 session_id,
                 SessionStatus.AGENT_LOOP,
                 reason=reason or "Resuming conspect agent loop after preprocessing review",
@@ -349,14 +369,14 @@ class PipelineOrchestrator:
         if pending_nodes:
             if session.lecture is None:
                 msg = f"Session '{session_id}' has no LectureDTC payload to resume."
-                return await self.session_manager.transition(
+                return await self._transition(
                     session_id,
                     SessionStatus.FAILED,
                     reason="Missing LectureDTC payload on interrupted graph resume",
                     error_message=msg,
                 )
 
-            await self.session_manager.transition(
+            await self._transition(
                 session_id,
                 SessionStatus.AGENT_LOOP,
                 reason=reason or "Resuming interrupted conspect graph",
@@ -376,7 +396,7 @@ class PipelineOrchestrator:
         # Case 3: Post-loop HITL edit or explicit recompilation requested.
         if edited_tex is not None or recompile:
             tex_to_compile = edited_tex if edited_tex is not None else (session.draft_tex or "")
-            await self.session_manager.transition(
+            await self._transition(
                 session_id,
                 SessionStatus.AGENT_LOOP,
                 reason=reason or "Recompiling LaTeX after Human-in-the-Loop review",
@@ -384,6 +404,7 @@ class PipelineOrchestrator:
             )
             return await self._compile_edited_tex(
                 session_id=session_id,
+                thread_id=session.thread_id,
                 lecture=session.lecture,
                 draft_tex=tex_to_compile,
                 existing_trace=session.execution_trace,
@@ -391,13 +412,13 @@ class PipelineOrchestrator:
 
         # Case 4: Approved existing compiled output as-is.
         if session.pdf_bytes is not None:
-            return await self.session_manager.transition(
+            return await self._transition(
                 session_id,
                 SessionStatus.COMPLETED,
                 reason=reason or "Approved during Human-in-the-Loop review",
             )
 
-        return await self.session_manager.transition(
+        return await self._transition(
             session_id,
             SessionStatus.FAILED,
             reason="No compiled PDF available upon HITL approval",
@@ -493,7 +514,7 @@ class PipelineOrchestrator:
     ) -> TaskSession:
         try:
             async with self._acquire_slot():
-                await self.session_manager.transition(
+                await self._transition(
                     session_id,
                     SessionStatus.PREPROCESSING,
                     reason="Starting lecture preprocessing",
@@ -504,7 +525,7 @@ class PipelineOrchestrator:
                 )
 
                 if policy.pause_after_preprocessing:
-                    return await self.session_manager.transition(
+                    return await self._transition(
                         session_id,
                         SessionStatus.HITL_PAUSE,
                         reason="Manual review requested after preprocessing",
@@ -513,7 +534,7 @@ class PipelineOrchestrator:
                         hitl_reason="Manual review requested after preprocessing.",
                     )
 
-                await self.session_manager.transition(
+                await self._transition(
                     session_id,
                     SessionStatus.AGENT_LOOP,
                     reason="Preprocessing complete; starting conspect agent loop",
@@ -558,7 +579,7 @@ class PipelineOrchestrator:
     ) -> TaskSession:
         try:
             async with self._acquire_slot():
-                await self.session_manager.transition(
+                await self._transition(
                     session_id,
                     SessionStatus.AGENT_LOOP,
                     reason="Starting conspect agent loop from provided LectureDTC",
@@ -600,13 +621,18 @@ class PipelineOrchestrator:
         graph_input: ConspectState | None,
     ) -> TaskSession:
         config = self._build_graph_config(thread_id)
-        final_state = await self._conspect_graph.ainvoke(graph_input, config=config)
+        final_state = await self._execute_graph_streaming(
+            session_id=session_id,
+            thread_id=thread_id,
+            graph_input=graph_input,
+            config=config,
+        )
         pending_nodes = await self._get_pending_graph_nodes(config)
         artifacts = self._extract_graph_artifacts(final_state)
 
         if pending_nodes:
             pause_reason = f"Conspect graph paused before node(s): {', '.join(pending_nodes)}."
-            return await self.session_manager.transition(
+            return await self._transition(
                 session_id,
                 SessionStatus.HITL_PAUSE,
                 reason=pause_reason,
@@ -622,7 +648,7 @@ class PipelineOrchestrator:
                 or "Conspect generation failed without producing a PDF artifact."
             )
             artifacts["error_message"] = err_msg
-            return await self.session_manager.transition(
+            return await self._transition(
                 session_id,
                 SessionStatus.FAILED,
                 reason="Conspect generation failed",
@@ -631,7 +657,7 @@ class PipelineOrchestrator:
 
         hitl_reason = policy.evaluate_post_agent_loop(lecture, artifacts["critique"])
         if hitl_reason is not None:
-            return await self.session_manager.transition(
+            return await self._transition(
                 session_id,
                 SessionStatus.HITL_PAUSE,
                 reason=hitl_reason,
@@ -639,7 +665,7 @@ class PipelineOrchestrator:
                 **artifacts,
             )
 
-        return await self.session_manager.transition(
+        return await self._transition(
             session_id,
             SessionStatus.COMPLETED,
             reason="Pipeline completed successfully",
@@ -650,6 +676,7 @@ class PipelineOrchestrator:
         self,
         *,
         session_id: str,
+        thread_id: str,
         lecture: LectureDTC | None,
         draft_tex: str,
         existing_trace: list[str],
@@ -667,7 +694,7 @@ class PipelineOrchestrator:
             )
         except Exception as exc:
             logger.exception("HITL recompilation raised an error for session '%s'", session_id)
-            return await self.session_manager.transition(
+            return await self._transition(
                 session_id,
                 SessionStatus.FAILED,
                 reason="HITL LaTeX recompilation failed",
@@ -677,9 +704,16 @@ class PipelineOrchestrator:
                 error_message=f"{type(exc).__name__}: {exc}",
             )
 
+        await self._notify_graph_node_update(
+            session_id=session_id,
+            thread_id=thread_id,
+            node_name="hitl_compile",
+            state_update={"draft_tex": draft_tex, **compile_update},
+        )
+
         updated_trace = [*existing_trace, "hitl_compile"]
         if compile_update["status"] == ConspectStatus.COMPLETED:
-            return await self.session_manager.transition(
+            return await self._transition(
                 session_id,
                 SessionStatus.COMPLETED,
                 reason="Human-edited LaTeX compiled successfully",
@@ -690,7 +724,7 @@ class PipelineOrchestrator:
                 execution_trace=updated_trace,
             )
 
-        return await self.session_manager.transition(
+        return await self._transition(
             session_id,
             SessionStatus.FAILED,
             reason="Human-edited LaTeX failed compilation",
@@ -713,12 +747,136 @@ class PipelineOrchestrator:
         session = await self.session_manager.get_session(session_id)
         if session.is_terminal:
             return session
-        return await self.session_manager.transition(
+        return await self._transition(
             session_id,
             SessionStatus.FAILED,
             reason=reason,
             error_message=error_message,
         )
+
+    async def _transition(
+        self,
+        session_id: str,
+        to_status: SessionStatus,
+        *,
+        reason: str | None = None,
+        lecture: LectureDTC | None = _UNSET,
+        preprocessing_telemetry: Any = _UNSET,
+        conspect_status: ConspectStatus | None = _UNSET,
+        draft_tex: str | None = _UNSET,
+        pdf_bytes: bytes | None = _UNSET,
+        critique: CritiqueReport | None = _UNSET,
+        compiler_errors: list[LatexError] | None = _UNSET,
+        execution_trace: list[str] | None = _UNSET,
+        hitl_reason: str | None = _UNSET,
+        error_message: str | None = _UNSET,
+    ) -> TaskSession:
+        updated = await self.session_manager.transition(
+            session_id,
+            to_status,
+            reason=reason,
+            lecture=lecture,
+            preprocessing_telemetry=preprocessing_telemetry,
+            conspect_status=conspect_status,
+            draft_tex=draft_tex,
+            pdf_bytes=pdf_bytes,
+            critique=critique,
+            compiler_errors=compiler_errors,
+            execution_trace=execution_trace,
+            hitl_reason=hitl_reason,
+            error_message=error_message,
+        )
+        await self._notify_session_transition(updated)
+        return updated
+
+    async def _execute_graph_streaming(
+        self,
+        *,
+        session_id: str,
+        thread_id: str,
+        graph_input: ConspectState | None,
+        config: dict[str, Any],
+    ) -> Mapping[str, Any]:
+        if not hasattr(self._conspect_graph, "astream"):
+            return await self._conspect_graph.ainvoke(graph_input, config=config)
+
+        accumulated_state: dict[str, Any] = dict(graph_input) if graph_input is not None else {}
+        async for chunk in self._conspect_graph.astream(
+            graph_input,
+            config=config,
+            stream_mode="updates",
+        ):
+            if not isinstance(chunk, Mapping):
+                continue
+            for node_name, node_update in chunk.items():
+                if node_name.startswith("__") or not isinstance(node_update, Mapping):
+                    continue
+                self._merge_state_update(accumulated_state, node_update)
+                await self._notify_graph_node_update(
+                    session_id=session_id,
+                    thread_id=thread_id,
+                    node_name=node_name,
+                    state_update=node_update,
+                )
+
+        if getattr(self._conspect_graph, "checkpointer", None) is not None:
+            try:
+                snapshot = await self._conspect_graph.aget_state(config)  # type: ignore[arg-type]
+            except Exception:
+                snapshot = None
+            if snapshot is not None and isinstance(snapshot.values, Mapping):
+                return dict(snapshot.values)
+
+        return accumulated_state
+
+    async def _notify_session_transition(self, session: TaskSession) -> None:
+        if not self._observers or not session.state_history:
+            return
+        event = session.state_history[-1]
+        for observer in tuple(self._observers):
+            try:
+                await observer.on_session_transition(session, event)
+            except Exception:
+                logger.warning(
+                    "Pipeline observer '%s' failed during on_session_transition for session '%s'",
+                    type(observer).__name__,
+                    session.session_id,
+                    exc_info=True,
+                )
+
+    async def _notify_graph_node_update(
+        self,
+        *,
+        session_id: str,
+        thread_id: str,
+        node_name: str,
+        state_update: Mapping[str, Any],
+    ) -> None:
+        if not self._observers:
+            return
+        for observer in tuple(self._observers):
+            try:
+                await observer.on_graph_node_update(session_id, thread_id, node_name, state_update)
+            except Exception:
+                logger.warning(
+                    "Pipeline observer '%s' failed during on_graph_node_update (%s) for session '%s'",
+                    type(observer).__name__,
+                    node_name,
+                    session_id,
+                    exc_info=True,
+                )
+
+    @staticmethod
+    def _merge_state_update(target: dict[str, Any], update: Mapping[str, Any]) -> None:
+        for key, value in update.items():
+            if key in _ADDITIVE_STATE_KEYS and isinstance(value, list):
+                existing = target.get(key)
+                if isinstance(existing, list):
+                    target[key] = [*existing, *value]
+                else:
+                    target[key] = list(value)
+            else:
+                target[key] = value
 
     async def _get_pending_graph_nodes(self, config: dict[str, Any]) -> tuple[str, ...]:
         if getattr(self._conspect_graph, "checkpointer", None) is None:
