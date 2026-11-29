@@ -1,12 +1,15 @@
 'use client'
 
 import { useRef, useState } from 'react'
+import Link from 'next/link'
 import {
   Check,
   ChevronDown,
   CircleAlert,
   Clock3,
+  Eye,
   FileDown,
+  FilePenLine,
   FileVideo2,
   LoaderCircle,
   PauseCircle,
@@ -14,7 +17,7 @@ import {
   RotateCw,
   Terminal,
 } from 'lucide-react'
-import { Button } from '@/components/ui/button'
+import { Button, buttonVariants } from '@/components/ui/button'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { cn } from '@/lib/utils'
 import type {
@@ -199,6 +202,33 @@ export function PipelineCard({ lecture, course, onRetry, onReplace, onDownload }
           </span>
         </button>
 
+        {(lecture.status === 'hitl_pause' || lecture.status === 'completed') && (
+          <Link
+            href={`/lectures/${encodeURIComponent(lecture.id)}`}
+            className={cn(
+              buttonVariants({
+                variant: lecture.status === 'hitl_pause' ? 'outline' : 'secondary',
+                size: 'sm',
+              }),
+              'h-8 shrink-0 gap-1.5 text-xs',
+              lecture.status === 'hitl_pause' &&
+                'border-warning/40 text-amber-100 hover:bg-warning/15',
+            )}
+          >
+            {lecture.status === 'hitl_pause' ? (
+              <>
+                <FilePenLine className="size-3.5" />
+                Review &amp; Edit
+              </>
+            ) : (
+              <>
+                <Eye className="size-3.5" />
+                Inspect
+              </>
+            )}
+          </Link>
+        )}
+
         {lecture.status === 'completed' && (
           <Button
             size="sm"
@@ -266,16 +296,28 @@ export function PipelineCard({ lecture, course, onRetry, onReplace, onDownload }
                   {lecture.hitlReason || 'Human-in-the-Loop checkpoint requires approval to continue.'}
                 </span>
               </p>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={busy}
-                onClick={handleRetry}
-                className="h-7 shrink-0 gap-1.5 border-warning/40 text-xs text-amber-100 hover:bg-warning/15"
-              >
-                <Play className={cn('size-3.5', busy && 'animate-pulse')} />
-                Approve &amp; Resume
-              </Button>
+              <div className="flex flex-wrap items-center gap-2">
+                <Link
+                  href={`/lectures/${encodeURIComponent(lecture.id)}`}
+                  className={cn(
+                    buttonVariants({ variant: 'outline', size: 'sm' }),
+                    'h-7 shrink-0 gap-1.5 border-warning/40 text-xs text-amber-100 hover:bg-warning/15',
+                  )}
+                >
+                  <FilePenLine className="size-3.5" />
+                  Open HITL Inspector
+                </Link>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={handleRetry}
+                  className="h-7 shrink-0 gap-1.5 border-warning/40 text-xs text-amber-100 hover:bg-warning/15"
+                >
+                  <Play className={cn('size-3.5', busy && 'animate-pulse')} />
+                  Approve &amp; Resume
+                </Button>
+              </div>
             </div>
           )}
 

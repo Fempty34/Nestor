@@ -1,10 +1,14 @@
 import type {
   AgentActivityEntry,
   AgentStateEventDto,
+  AmbiguousMathSectionDto,
   CompilerLogEventDto,
   ConspectStatus,
   Course,
+  CritiqueReportDto,
   DraftLatexSnapshotEventDto,
+  HitlSubmissionInput,
+  HumanOverrideRecordDto,
   LectureJob,
   LectureStatus,
   PipelineStep,
@@ -559,6 +563,94 @@ let mockJobs: LectureJob[] = [
     isInterrupted: true,
     pendingNodes: ['compiler'],
     hitlReason: 'Low-confidence formula in block #2 (0.61 < 0.75) before compilation.',
+    draftTex: [
+      '\\documentclass[11pt,a4paper]{article}',
+      '\\usepackage{amsmath,amssymb,amsthm}',
+      '\\newtheorem{definition}{Definition}',
+      '\\newtheorem{theorem}{Theorem}',
+      '\\begin{document}',
+      '\\section*{Lecture 5: Metric Spaces \\& Topology Basics}',
+      '',
+      '\\begin{definition}[Open Ball]',
+      'Let $(X, d)$ be a metric space. The open ball of radius $r > 0$ centered at $x_0 \\in X$ is defined as',
+      '\\[ B_r(x_0) = \\{ x \\in X : d(x, x_0) < r \\}. \\]',
+      '\\end{definition}',
+      '',
+      '\\begin{theorem}[Hausdorff Separation]',
+      'Every metric space $(X, d)$ is Hausdorff: for any distinct points $x \\neq y$ in $X$, setting $r = \\frac{1}{2} d(x, y) > 0$ yields disjoint open balls $B_r(x) \\cap B_r(y) = \\emptyset$.',
+      '\\end{theorem}',
+      '',
+      '\\begin{definition}[Compactness via Open Covers]',
+      'A subset $K \\subseteq X$ is compact if every open cover $\\{U_\\alpha\\}_{\\alpha \\in A}$ admits a finite subcover $K \\subseteq \\bigcup_{i=1}^{?} U_{\\alpha_i}$.',
+      '\\end{definition}',
+      '',
+      '\\begin{proof}',
+      'Suppose $z \\in B_r(x) \\cap B_r(y)$. By the triangle inequality, $d(x, y) \\le d(x, z) + d(z, y) < r + r = d(x, y)$, contradiction.',
+      '\\end{proof}',
+      '\\end{document}',
+    ].join('\n'),
+    critique: {
+      accepted: false,
+      summary: 'Draft captures metric axioms and Hausdorff proof cleanly, but flagged 1 uncertain finite index bound and 1 omitted compactness hypothesis.',
+      issues: [
+        {
+          block_index: 2,
+          line: 18,
+          end_line: 18,
+          excerpt: 'K \\subseteq \\bigcup_{i=1}^{?} U_{\\alpha_i}',
+          severity: 'error',
+          category: 'formula',
+          description: 'Upper summation/union index is rendered as "?" due to chalk occlusion on the blackboard.',
+          suggestion: 'Replace "?" with a finite integer bound such as "n" (i.e. \\bigcup_{i=1}^{n} U_{\\alpha_i}).',
+        },
+        {
+          block_index: 1,
+          line: 14,
+          end_line: 14,
+          excerpt: 'setting $r = \\frac{1}{2} d(x, y) > 0$',
+          severity: 'warning',
+          category: 'logic',
+          description: 'Clarify that $d(x, y) > 0$ follows from $x \\neq y$ by the positive-definiteness axiom of a metric.',
+          suggestion: 'Add "(since $x \\neq y \\implies d(x,y) > 0$)" before defining $r$.',
+        },
+      ],
+    },
+    ambiguousSections: [
+      {
+        block_index: 2,
+        time_range: '14:22 - 15:40',
+        confidence: 0.61,
+        has_formula: true,
+        board_content: 'K \\subseteq \\bigcup_{i=1}^{?} U_{\\alpha_i}',
+        lector_speech: 'Every open cover of K contains a finite subcover U alpha one through U alpha n.',
+        reason: 'Low-confidence math block (0.61 < 0.75); 1 critic issue(s) flagged',
+        related_issues: [
+          {
+            block_index: 2,
+            line: 18,
+            end_line: 18,
+            excerpt: 'K \\subseteq \\bigcup_{i=1}^{?} U_{\\alpha_i}',
+            severity: 'error',
+            category: 'formula',
+            description: 'Upper summation/union index is rendered as "?" due to chalk occlusion on the blackboard.',
+            suggestion: 'Replace "?" with "n" (\\bigcup_{i=1}^{n} U_{\\alpha_i}).',
+          },
+        ],
+      },
+      {
+        block_index: 3,
+        time_range: '19:05 - 20:10',
+        confidence: 0.71,
+        has_formula: true,
+        board_content: 'd(x, y) \\le d(x, z) + d(z, y) < 2r',
+        lector_speech: 'By triangle inequality the distance is strictly less than two r which equals d of x and y.',
+        reason: 'Low-confidence math block (0.71 < 0.75)',
+        related_issues: [],
+      },
+    ],
+    compilerErrors: [],
+    humanNotes: null,
+    humanOverrides: [],
     progress: 60,
     createdAt: '2026-03-18T12:13:00Z',
     updatedAt: new Date().toISOString(),
@@ -584,9 +676,9 @@ let mockJobs: LectureJob[] = [
         timestamp: '2026-03-18T12:13:14Z',
         kind: 'agent_state',
         stage: 'critic',
-        severity: 'success',
-        message: 'Critic approved LaTeX draft',
-        detail: 'Mathematical structure verified; flagged 1 low-confidence OCR symbol.',
+        severity: 'warning',
+        message: 'Critic requested revision (2 issues)',
+        detail: 'Flagged uncertain upper bound in finite subcover formula and minor proof clarity note.',
       },
       {
         id: 'mock-105-3',
@@ -609,6 +701,35 @@ let mockJobs: LectureJob[] = [
     sessionStatus: 'completed',
     conspectStatus: 'completed',
     hasPdf: true,
+    draftTex: [
+      '\\documentclass[11pt,a4paper]{article}',
+      '\\usepackage{amsmath,amssymb,amsthm}',
+      '\\newtheorem{definition}{Definition}',
+      '\\newtheorem{theorem}{Theorem}',
+      '\\begin{document}',
+      '\\section*{Lecture 3: Darboux Sums \\& Integrability}',
+      '',
+      '\\begin{definition}[Upper and Lower Darboux Sums]',
+      'Given a bounded function $f: [a,b] \\to \\mathbb{R}$ and a partition $P = \\{x_0, x_1, \\dots, x_n\\}$, define',
+      '\\[ L(f, P) = \\sum_{i=1}^n m_i \\Delta x_i, \\qquad U(f, P) = \\sum_{i=1}^n M_i \\Delta x_i, \\]',
+      'where $m_i = \\inf_{x \\in [x_{i-1}, x_i]} f(x)$ and $M_i = \\sup_{x \\in [x_{i-1}, x_i]} f(x)$.',
+      '\\end{definition}',
+      '',
+      '\\begin{theorem}[Darboux Criterion]',
+      'A bounded function $f$ is Riemann integrable on $[a,b]$ if and only if for every $\\varepsilon > 0$ there exists a partition $P$ such that',
+      '\\[ U(f, P) - L(f, P) < \\varepsilon. \\]',
+      '\\end{theorem}',
+      '\\end{document}',
+    ].join('\n'),
+    critique: {
+      accepted: true,
+      summary: 'Notation, inf/sup definitions, and Darboux integrability criterion verified cleanly.',
+      issues: [],
+    },
+    ambiguousSections: [],
+    compilerErrors: [],
+    humanNotes: null,
+    humanOverrides: [],
     progress: 100,
     createdAt: '2026-03-17T09:00:00Z',
     updatedAt: new Date().toISOString(),
@@ -873,7 +994,53 @@ export async function getCourses(): Promise<CoursesResponse> {
   return response.json() as Promise<CoursesResponse>
 }
 
+function lectureJobToSessionDetailDto(job: LectureJob): SessionDetailResponseDto {
+  const sessionStatus: SessionStatus =
+    job.sessionStatus ??
+    (job.status === 'completed'
+      ? 'completed'
+      : job.status === 'failed'
+        ? 'failed'
+        : job.status === 'hitl_pause'
+          ? 'hitl_pause'
+          : job.status === 'preprocessing' || job.status === 'pending'
+            ? job.status
+            : 'agent_loop')
+
+  return {
+    session_id: job.id,
+    thread_id: job.threadId ?? job.id,
+    status: sessionStatus,
+    conspect_status: job.conspectStatus ?? null,
+    is_interrupted: job.isInterrupted ?? job.status === 'hitl_pause',
+    pending_nodes: job.pendingNodes ?? [],
+    hitl_reason: job.hitlReason ?? null,
+    draft_tex: job.draftTex ?? null,
+    critique: job.critique ?? null,
+    ambiguous_sections: job.ambiguousSections ?? [],
+    compiler_errors: job.compilerErrors ?? [],
+    execution_trace: job.executionTrace ?? [],
+    human_notes: job.humanNotes ?? null,
+    human_overrides: job.humanOverrides ?? [],
+    has_pdf: job.hasPdf ?? job.status === 'completed',
+    error_message: job.error ?? null,
+    created_at: job.createdAt,
+    updated_at: job.updatedAt,
+    started_at: job.startedAt ?? job.createdAt,
+    completed_at: job.completedAt ?? (job.status === 'completed' ? job.updatedAt : null),
+    title: job.title,
+    course_id: job.courseId,
+    source_name: job.sourceName,
+    pdf_url: job.pdfUrl,
+  }
+}
+
 export async function getSessions(statusFilter?: SessionStatus): Promise<SessionDetailResponseDto[]> {
+  if (USE_MOCK_DATA) {
+    await delay(140)
+    const dtos = mockJobs.map(lectureJobToSessionDetailDto)
+    return statusFilter ? dtos.filter((item) => item.status === statusFilter) : dtos
+  }
   const url = new URL(`${API_BASE_URL}/sessions`)
   if (statusFilter) url.searchParams.set('status', statusFilter)
   const response = await fetch(url.toString(), { cache: 'no-store' })
@@ -882,6 +1049,12 @@ export async function getSessions(statusFilter?: SessionStatus): Promise<Session
 }
 
 export async function getSessionDetail(sessionId: string): Promise<SessionDetailResponseDto> {
+  if (USE_MOCK_DATA) {
+    await delay(140)
+    const job = mockJobs.find((item) => item.id === sessionId)
+    if (!job) throw new Error(`Session '${sessionId}' was not found.`)
+    return lectureJobToSessionDetailDto(job)
+  }
   const response = await fetch(`${API_BASE_URL}/sessions/${encodeURIComponent(sessionId)}`, {
     cache: 'no-store',
   })
@@ -893,6 +1066,145 @@ export async function submitSessionOverrides(
   sessionId: string,
   payload: SessionOverrideRequestDto,
 ): Promise<SessionDetailResponseDto> {
+  if (USE_MOCK_DATA) {
+    await delay(320)
+    const existing = mockJobs.find((item) => item.id === sessionId)
+    if (!existing) throw new Error(`Session '${sessionId}' was not found.`)
+    if (existing.status !== 'hitl_pause') {
+      throw new Error(`Session '${sessionId}' is in '${existing.status}' state and cannot accept HITL overrides.`)
+    }
+    if (payload.approve_critique && payload.critique_override) {
+      throw new Error("Pass either 'approve_critique=True' or 'critique_override', not both.")
+    }
+
+    const now = new Date().toISOString()
+    const editedTex = payload.edited_tex !== undefined && payload.edited_tex !== null ? payload.edited_tex : existing.draftTex
+    const blockOverrides = payload.block_overrides ?? []
+    const overrideByIndex = new Map(blockOverrides.map((item) => [item.block_index, item]))
+
+    const updatedAmbiguous: AmbiguousMathSectionDto[] = (existing.ambiguousSections ?? []).reduce<
+      AmbiguousMathSectionDto[]
+    >((acc, section) => {
+      const override = overrideByIndex.get(section.block_index)
+      if (!override) {
+        acc.push(section)
+        return acc
+      }
+      const nextConfidence = override.confidence ?? 1.0
+      const updatedSection: AmbiguousMathSectionDto = {
+        ...section,
+        confidence: nextConfidence,
+        has_formula: override.has_formula ?? section.has_formula,
+        board_content: override.board_content ?? section.board_content,
+        lector_speech: override.lector_speech ?? section.lector_speech,
+      }
+      if (nextConfidence < 0.75 || updatedSection.related_issues.length > 0) {
+        acc.push(updatedSection)
+      }
+      return acc
+    }, [])
+
+    let nextCritique: CritiqueReportDto | null = existing.critique ?? null
+    if (payload.critique_override) {
+      nextCritique = payload.critique_override
+    } else if (payload.approve_critique && nextCritique) {
+      nextCritique = { ...nextCritique, accepted: true }
+    }
+
+    const overrideRecord: HumanOverrideRecordDto = {
+      approved: payload.approved ?? true,
+      edited_tex_applied: payload.edited_tex !== undefined && payload.edited_tex !== null,
+      block_indices_overridden: blockOverrides.map((item) => item.block_index).sort((a, b) => a - b),
+      critique_overridden: Boolean(payload.approve_critique || payload.critique_override),
+      comment: payload.human_notes ?? payload.reason ?? null,
+      timestamp: now,
+    }
+
+    const shouldResume = payload.resume ?? true
+    const approved = payload.approved ?? true
+    let nextStatus: LectureStatus = existing.status
+    let nextSessionStatus: SessionStatus = existing.sessionStatus ?? 'hitl_pause'
+    let nextConspectStatus: ConspectStatus | null = existing.conspectStatus ?? 'critiquing'
+    let nextError: string | undefined = existing.error
+    let nextPendingNodes = existing.pendingNodes ?? []
+    let nextHitlReason = existing.hitlReason ?? null
+    let nextActivity = existing.activityLog
+
+    if (shouldResume && !approved) {
+      nextStatus = 'failed'
+      nextSessionStatus = 'failed'
+      nextConspectStatus = 'failed'
+      nextError = payload.reason || 'Rejected during Human-in-the-Loop review.'
+      nextPendingNodes = []
+      nextHitlReason = null
+      nextActivity = appendActivityLog(nextActivity, {
+        timestamp: now,
+        kind: 'session_status',
+        stage: 'failed',
+        severity: 'error',
+        message: nextError,
+      })
+    } else if (shouldResume) {
+      nextStatus = 'compiling'
+      nextSessionStatus = 'agent_loop'
+      nextConspectStatus = 'compiling'
+      nextError = undefined
+      nextPendingNodes = []
+      nextHitlReason = null
+      nextActivity = appendActivityLog(nextActivity, {
+        timestamp: now,
+        kind: 'session_status',
+        stage: 'compiling',
+        severity: 'info',
+        message: payload.reason || 'HITL overrides applied; resumed LangGraph compilation',
+      })
+    } else {
+      nextActivity = appendActivityLog(nextActivity, {
+        timestamp: now,
+        kind: 'agent_state',
+        stage: 'hitl_override',
+        severity: 'info',
+        message: 'Staged LaTeX and DTC edits while paused',
+      })
+    }
+
+    const updatedJob: LectureJob = {
+      ...existing,
+      status: nextStatus,
+      sessionStatus: nextSessionStatus,
+      conspectStatus: nextConspectStatus,
+      isInterrupted: nextStatus === 'hitl_pause',
+      pendingNodes: nextPendingNodes,
+      hitlReason: nextHitlReason,
+      draftTex: editedTex,
+      critique: nextCritique,
+      ambiguousSections: updatedAmbiguous,
+      humanNotes: payload.human_notes !== undefined ? payload.human_notes : existing.humanNotes,
+      humanOverrides: [...(existing.humanOverrides ?? []), overrideRecord],
+      progress: computeLectureProgress(
+        nextStatus,
+        buildPipelineSteps({
+          status: nextStatus,
+          conspectStatus: nextConspectStatus,
+          executionTrace: existing.executionTrace,
+          pendingNodes: nextPendingNodes,
+        }),
+      ),
+      steps: buildPipelineSteps({
+        status: nextStatus,
+        conspectStatus: nextConspectStatus,
+        executionTrace: existing.executionTrace,
+        pendingNodes: nextPendingNodes,
+      }),
+      error: nextError,
+      updatedAt: now,
+      activityLog: nextActivity,
+    }
+
+    mockJobs = mockJobs.map((item) => (item.id === sessionId ? updatedJob : item))
+    return lectureJobToSessionDetailDto(updatedJob)
+  }
+
   const response = await fetch(`${API_BASE_URL}/sessions/${encodeURIComponent(sessionId)}/overrides`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -900,6 +1212,68 @@ export async function submitSessionOverrides(
   })
   if (!response.ok) throw new Error(await parseErrorDetail(response, 'Unable to submit session overrides'))
   return response.json() as Promise<SessionDetailResponseDto>
+}
+
+export function buildSessionOverridePayload(
+  input: HitlSubmissionInput,
+  resume: boolean,
+): SessionOverrideRequestDto {
+  const approved = input.approved ?? true
+  const effectiveResume = approved ? resume : true
+  const payload: SessionOverrideRequestDto = {
+    approved,
+    resume: effectiveResume,
+  }
+
+  if (input.editedTex !== undefined && input.editedTex !== null) {
+    payload.edited_tex = input.editedTex
+  }
+  if (input.blockOverrides && input.blockOverrides.length > 0) {
+    payload.block_overrides = input.blockOverrides
+  }
+  if (input.critiqueOverride) {
+    payload.critique_override = input.critiqueOverride
+  } else if (input.approveCritique) {
+    payload.approve_critique = true
+  }
+  if (input.humanNotes !== undefined && input.humanNotes !== null && input.humanNotes.trim() !== '') {
+    payload.human_notes = input.humanNotes.trim()
+  }
+  if (input.recompile !== undefined) {
+    payload.recompile = input.recompile
+  }
+  if (input.reason !== undefined && input.reason !== null && input.reason.trim() !== '') {
+    payload.reason = input.reason.trim()
+  }
+
+  return payload
+}
+
+export async function getLectureSession(sessionId: string): Promise<LectureJob> {
+  const detail = await getSessionDetail(sessionId)
+  return mapSessionDetailToLectureJob(detail)
+}
+
+export async function saveHitlDraft(
+  sessionId: string,
+  input: Omit<HitlSubmissionInput, 'approved'>,
+): Promise<LectureJob> {
+  const payload = buildSessionOverridePayload({ ...input, approved: true }, false)
+  const detail = await submitSessionOverrides(sessionId, payload)
+  return mapSessionDetailToLectureJob(detail)
+}
+
+export async function submitHitlReview(
+  sessionId: string,
+  input: HitlSubmissionInput,
+): Promise<LectureJob> {
+  const payload = buildSessionOverridePayload(input, true)
+  const detail = await submitSessionOverrides(sessionId, payload)
+  return mapSessionDetailToLectureJob(detail)
+}
+
+export function createMockPdfBlobUrl(title: string): string {
+  return URL.createObjectURL(createMockPdf(title))
 }
 
 export async function getLectures(): Promise<LecturesResponse> {
