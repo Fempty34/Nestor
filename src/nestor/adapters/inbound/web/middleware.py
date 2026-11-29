@@ -10,8 +10,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from nestor.adapters.inbound.web.logging import request_id_ctx
+from nestor.adapters.inbound.web.logging import request_id_ctx, set_nestor_log_level
 from nestor.adapters.inbound.web.settings import WebServerSettings
+from nestor.core.config.runtime import RuntimeConfigProvider
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +55,15 @@ class RequestIdMiddleware:
         request_id = _sanitize_request_id(incoming_id)
         scope.setdefault("state", {})["request_id"] = request_id
         token = request_id_ctx.set(request_id)
+
+        app = scope.get("app")
+        store = getattr(getattr(app, "state", None), "runtime_config_store", None)
+        if isinstance(store, RuntimeConfigProvider):
+            try:
+                active_cfg = await store.get_config()
+                set_nestor_log_level(active_cfg.log_level)
+            except Exception:
+                logger.debug("Failed to refresh runtime log level for request", exc_info=True)
 
         start = time.perf_counter()
         status_code: int | None = None

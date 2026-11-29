@@ -107,6 +107,9 @@ class LecturePreprocessor:
         *,
         course_metadata: CourseMetadata | None = None,
         output_workdir: Path | None = None,
+        fps: float | None = None,
+        batch_duration: float | None = None,
+        multimodal_model: str | None = None,
     ) -> PreprocessingResult:
         """Execute end-to-end preprocessing contour on the provided lecture video.
 
@@ -160,11 +163,16 @@ class LecturePreprocessor:
                 root_dir,
             )
 
+            effective_fps = fps if fps is not None else self._fps
+            effective_batch_duration = (
+                batch_duration if batch_duration is not None else self._batch_duration
+            )
+
             async def _run_audio() -> AudioProcessingResult:
                 nonlocal audio_duration
                 t_start = time.perf_counter()
                 res = await audio_proc.process_lecture_audio(
-                    video_file, audio_workdir, segment_duration=self._batch_duration
+                    video_file, audio_workdir, segment_duration=effective_batch_duration
                 )
                 audio_duration = round(time.perf_counter() - t_start, 3)
                 logger.info(
@@ -178,7 +186,10 @@ class LecturePreprocessor:
                 nonlocal video_duration
                 t_start = time.perf_counter()
                 res = await video_proc.extract_frames(
-                    video_file, video_workdir, fps=self._fps, batch_duration=self._batch_duration
+                    video_file,
+                    video_workdir,
+                    fps=effective_fps,
+                    batch_duration=effective_batch_duration,
                 )
                 video_duration = round(time.perf_counter() - t_start, 3)
                 logger.info(
@@ -219,8 +230,8 @@ class LecturePreprocessor:
                     time_range = audio_seg.time_range
                 else:
                     time_range = TimeRange(
-                        start=float(batch_idx * self._batch_duration),
-                        end=float((batch_idx + 1) * self._batch_duration),
+                        start=float(batch_idx * effective_batch_duration),
+                        end=float((batch_idx + 1) * effective_batch_duration),
                     )
 
                 audio_file = audio_seg.path if audio_seg is not None else None
@@ -242,6 +253,7 @@ class LecturePreprocessor:
                     time_range=time_range,
                     start_index=current_block_index,
                     batch_index=batch_idx,
+                    model=multimodal_model,
                 )
 
                 for b_offset, block in enumerate(batch_blocks):

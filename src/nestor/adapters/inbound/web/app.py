@@ -14,9 +14,10 @@ from psycopg_pool import AsyncConnectionPool
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from nestor.adapters.inbound.web.broadcaster import EventBroadcaster
-from nestor.adapters.inbound.web.logging import configure_logging
+from nestor.adapters.inbound.web.logging import configure_logging, set_nestor_log_level
 from nestor.adapters.inbound.web.middleware import register_middlewares
 from nestor.adapters.inbound.web.routes import (
+    config_router,
     courses_router,
     health_router,
     sessions_router,
@@ -34,12 +35,18 @@ from nestor.adapters.outbound.storage.database import (
     create_session_factory,
 )
 from nestor.adapters.outbound.storage.migrations import run_migrations
+from nestor.adapters.outbound.storage.runtime_config_store import (
+    InMemoryRuntimeConfigStore,
+    PostgresRuntimeConfigStore,
+    RuntimeConfigStore,
+)
 from nestor.adapters.outbound.storage.session_store import PostgresSessionManager
 from nestor.adapters.outbound.telemetry.langfuse import (
     initialize_langfuse,
     shutdown_langfuse,
 )
 from nestor.core.config.database import DatabaseConfig
+from nestor.core.config.runtime import RuntimeConfig
 from nestor.pipeline.conspect.graph import create_postgres_checkpointer, create_psycopg_pool
 from nestor.pipeline.orchestrator import PipelineOrchestrator
 
@@ -76,6 +83,12 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.orchestrator.attach_checkpointer(pg_checkpointer)
     if isinstance(course_repo, PostgresCourseRepository):
         await course_repo.seed_defaults()
+    runtime_config_store: RuntimeConfigStore | None = getattr(
+        app.state, "runtime_config_store", None
+    )
+    if runtime_config_store is not None:
+        active_runtime_config = await runtime_config_store.get_config()
+        set_nestor_log_level(active_runtime_config.log_level)
 
     initialize_langfuse()
 
@@ -103,6 +116,7 @@ def create_app(
     orchestrator: PipelineOrchestrator | None = None,
     broadcaster: EventBroadcaster | None = None,
     course_repository: CourseRepository | None = None,
+    runtime_config_store: RuntimeConfigStore | None = None,
 ) -> FastAPI:
     """Create and configure a FastAPI application instance.
 
@@ -116,6 +130,19 @@ def create_app(
     resolved_broadcaster = broadcaster or EventBroadcaster(
         max_queue_size=resolved_settings.ws_max_queue_size,
         history_limit=resolved_settings.ws_history_limit,
+    )
+
+    runtime_defaults = RuntimeConfig.from_env(
+        pipeline_mode=resolved_settings.pipeline_mode.value,
+        log_level=resolved_settings.log_level.value,
+        hitl_pause_after_preprocessing=resolved_settings.hitl_pause_after_preprocessing,
+        hitl_pause_before_compile_on_ambiguous_math=(
+            resolved_settings.hitl_pause_before_compile_on_ambiguous_math
+        ),
+        hitl_pause_before_completion=resolved_settings.hitl_pause_before_completion,
+    )
+    resolved_runtime_config_store: RuntimeConfigStore = (
+        runtime_config_store or InMemoryRuntimeConfigStore(defaults=runtime_defaults)
     )
 
     db_engine: AsyncEngine | None = None
@@ -137,6 +164,11 @@ def create_app(
         pg_session_manager = PostgresSessionManager(session_factory)
         if course_repository is None:
             resolved_course_repo = PostgresCourseRepository(session_factory)
+        if runtime_config_store is None:
+            resolved_runtime_config_store = PostgresRuntimeConfigStore(
+                session_factory,
+                defaults=runtime_defaults,
+            )
         pg_checkpointer_pool = create_psycopg_pool(
             db_config.psycopg_url,
             min_size=1,
@@ -147,6 +179,7 @@ def create_app(
         resolved_settings,
         resolved_broadcaster,
         session_manager=pg_session_manager,
+        runtime_config_store=resolved_runtime_config_store,
     )
     if orchestrator is not None:
         resolved_orchestrator.add_observer(resolved_broadcaster)
@@ -170,6 +203,7 @@ def create_app(
     app.state.orchestrator = resolved_orchestrator
     app.state.owns_orchestrator = owns_orchestrator
     app.state.course_repository = resolved_course_repo
+    app.state.runtime_config_store = resolved_runtime_config_store
     app.state.db_engine = db_engine
     app.state.pg_checkpointer = None
     app.state.pg_checkpointer_pool = pg_checkpointer_pool
@@ -178,11 +212,13 @@ def create_app(
 
     register_middlewares(app, resolved_settings)
     app.include_router(health_router)
+    app.include_router(config_router)
     app.include_router(courses_router)
     app.include_router(sessions_router)
     app.include_router(ws_router)
 
     api_v1_router = APIRouter(prefix="/api/v1")
+    api_v1_router.include_router(config_router)
     api_v1_router.include_router(courses_router)
     api_v1_router.include_router(sessions_router)
     app.include_router(api_v1_router)

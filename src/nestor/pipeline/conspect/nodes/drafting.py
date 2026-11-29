@@ -2,8 +2,10 @@
 
 import logging
 import re
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
+
+from langchain_core.runnables import RunnableConfig
 
 from nestor.domain.contracts.dtc import CourseMetadata, DTCBlock, LectureDTC
 from nestor.pipeline.conspect.state import ConspectState, ConspectStatus, CritiqueReport
@@ -391,7 +393,14 @@ def create_drafting_node(
         Async node callable compatible with ``ConspectState`` and ``build_conspect_graph``.
     """
 
-    async def drafting_node(state: ConspectState) -> dict[str, Any]:
+    async def drafting_node(
+        state: ConspectState,
+        config: RunnableConfig | None = None,
+    ) -> dict[str, Any]:
+        configurable = config.get("configurable", {}) if isinstance(config, Mapping) else {}
+        effective_model = configurable.get("drafting_model") or model
+        raw_temp = configurable.get("drafting_temperature")
+        effective_temperature = float(raw_temp) if raw_temp is not None else temperature
         lecture = state["lecture"]
         critique = state.get("critique")
         critique_history = state.get("critique_history", [])
@@ -427,8 +436,8 @@ def create_drafting_node(
         response = await llm_client.generate(
             prompt,
             system_instruction=system_instruction,
-            model=model,
-            temperature=temperature,
+            model=effective_model,
+            temperature=effective_temperature,
             max_tokens=max_tokens,
         )
 

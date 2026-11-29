@@ -18,6 +18,7 @@ from nestor.adapters.outbound.ffmpeg.fake import FakeAudioProcessor
 from nestor.adapters.outbound.ffmpeg.fake_video import FakeVideoProcessor
 from nestor.adapters.outbound.llm.fake_multimodal import FakeMultimodalBatchExtractor
 from nestor.core.config.compiler import TectonicConfig
+from nestor.core.config.runtime import RuntimeConfigProvider
 from nestor.domain.contracts.dtc import (
     CourseMetadata,
     DTCBlock,
@@ -394,6 +395,7 @@ def build_orchestrator_for_settings(
     *,
     session_manager: SessionStore | None = None,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
+    runtime_config_store: RuntimeConfigProvider | None = None,
 ) -> PipelineOrchestrator:
     """Construct the ``PipelineOrchestrator`` configured for production or offline demo mode."""
     policy = build_hitl_policy_from_settings(settings)
@@ -403,6 +405,7 @@ def build_orchestrator_for_settings(
             checkpointer=checkpointer,
             default_hitl_policy=policy,
             event_observer=broadcaster,
+            runtime_config_store=runtime_config_store,
         )
 
     delay = settings.demo_stage_delay_seconds
@@ -421,4 +424,5 @@ def build_orchestrator_for_settings(
         checkpointer=checkpointer,
         default_hitl_policy=policy,
         event_observer=broadcaster,
+        runtime_config_store=runtime_config_store,
     )

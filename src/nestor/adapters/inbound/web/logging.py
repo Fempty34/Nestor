@@ -7,7 +7,8 @@ from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
 
-from nestor.adapters.inbound.web.settings import LogFormat, WebServerSettings
+from nestor.adapters.inbound.web.settings import LogFormat, LogLevel, WebServerSettings
+from nestor.core.config.runtime import RuntimeConfig
 
 _NESTOR_HANDLER_TAG = "_nestor_web_handler"
 
@@ -50,14 +51,32 @@ class JsonLogFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False)
 
 
-def configure_logging(settings: WebServerSettings) -> logging.Logger:
+def set_nestor_log_level(level: str | LogLevel) -> str:
+    """Dynamically update the ``nestor`` logger and web handler level without recreating handlers."""
+    resolved = level.value if isinstance(level, LogLevel) else str(level).strip().upper()
+    logger = logging.getLogger("nestor")
+    logger.setLevel(resolved)
+    for handler in logger.handlers:
+        if getattr(handler, _NESTOR_HANDLER_TAG, False):
+            handler.setLevel(resolved)
+    return resolved
+
+
+def configure_logging(
+    settings: WebServerSettings,
+    *,
+    runtime_config: RuntimeConfig | None = None,
+) -> logging.Logger:
     """Configure the ``nestor`` logger idempotently from web adapter settings.
 
     Replaces any previously attached handler created by this adapter so
     repeated calls to ``create_app()`` (e.g. across tests) do not duplicate logs.
     """
+    active_level = (
+        runtime_config.log_level if runtime_config is not None else settings.log_level.value
+    )
     logger = logging.getLogger("nestor")
-    logger.setLevel(settings.log_level.value)
+    logger.setLevel(active_level)
 
     for existing in list(logger.handlers):
         if getattr(existing, _NESTOR_HANDLER_TAG, False):
@@ -66,7 +85,7 @@ def configure_logging(settings: WebServerSettings) -> logging.Logger:
 
     handler = logging.StreamHandler(sys.stdout)
     setattr(handler, _NESTOR_HANDLER_TAG, True)
-    handler.setLevel(settings.log_level.value)
+    handler.setLevel(active_level)
     handler.addFilter(RequestIdFilter())
 
     formatter: logging.Formatter = (

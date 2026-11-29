@@ -1,8 +1,10 @@
 """Critic agent node for rigorous mathematical validation and hallucination elimination."""
 
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
+
+from langchain_core.runnables import RunnableConfig
 
 from nestor.domain.contracts.dtc import LectureDTC
 from nestor.pipeline.conspect.nodes.drafting import (
@@ -266,7 +268,14 @@ def create_critic_node(
         Async node callable compatible with ``ConspectState`` and ``build_conspect_graph``.
     """
 
-    async def critic_node(state: ConspectState) -> dict[str, Any]:
+    async def critic_node(
+        state: ConspectState,
+        config: RunnableConfig | None = None,
+    ) -> dict[str, Any]:
+        configurable = config.get("configurable", {}) if isinstance(config, Mapping) else {}
+        effective_model = configurable.get("critic_model") or model
+        raw_temp = configurable.get("critic_temperature")
+        effective_temperature = float(raw_temp) if raw_temp is not None else temperature
         lecture = state["lecture"]
         draft_tex = state.get("draft_tex", "")
         prior_critiques = state.get("critique_history", [])
@@ -311,8 +320,8 @@ def create_critic_node(
             prompt,
             CritiqueReport,
             system_instruction=system_instruction,
-            model=model,
-            temperature=temperature,
+            model=effective_model,
+            temperature=effective_temperature,
             max_tokens=max_tokens,
         )
 
