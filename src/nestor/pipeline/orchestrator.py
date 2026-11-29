@@ -17,6 +17,7 @@ from nestor.adapters.outbound.telemetry.langfuse import (
     build_lecture_trace_attributes,
     langfuse_trace_scope,
 )
+from nestor.core.config.runtime import RuntimeConfig, RuntimeConfigProvider
 from nestor.domain.contracts.dtc import CourseMetadata, LectureDTC
 from nestor.pipeline.conspect.graph import (
     DEFAULT_MAX_DRAFT_ATTEMPTS,
@@ -186,6 +187,7 @@ class PipelineOrchestrator:
         default_hitl_policy: HitlPolicy | None = None,
         max_concurrent_tasks: int | None = None,
         event_observer: PipelineEventObserver | None = None,
+        runtime_config_store: RuntimeConfigProvider | None = None,
     ) -> None:
         if conspect_graph is not None and any(
             arg is not None
@@ -227,6 +229,8 @@ class PipelineOrchestrator:
         )
         self._tasks: dict[str, asyncio.Task[TaskSession]] = {}
         self._policies: dict[str, HitlPolicy] = {}
+        self._runtime_config_store = runtime_config_store
+        self._session_runtime_configs: dict[str, RuntimeConfig] = {}
         self._observers: list[PipelineEventObserver] = []
         if event_observer is not None:
             self._observers.append(event_observer)
@@ -268,7 +272,12 @@ class PipelineOrchestrator:
         """
         self._validate_budgets(max_draft_attempts, max_patch_attempts)
         resolved_video_path = Path(video_path)
-        resolved_policy = hitl_policy or self._default_hitl_policy
+        runtime_config = await self._resolve_runtime_config()
+        resolved_policy = hitl_policy or (
+            self._build_hitl_policy_from_runtime(runtime_config)
+            if runtime_config is not None
+            else self._default_hitl_policy
+        )
         self._validate_policy_for_graph(resolved_policy)
 
         session = await self.session_manager.create_session(
@@ -278,6 +287,8 @@ class PipelineOrchestrator:
             course_metadata=course_metadata,
         )
         self._policies[session.session_id] = resolved_policy
+        if runtime_config is not None:
+            self._session_runtime_configs[session.session_id] = runtime_config
         await self._notify_session_transition(session)
 
         self._spawn_task(
@@ -290,6 +301,7 @@ class PipelineOrchestrator:
                 policy=resolved_policy,
                 max_draft_attempts=max_draft_attempts,
                 max_patch_attempts=max_patch_attempts,
+                runtime_config=runtime_config,
             ),
         )
         return session
@@ -306,7 +318,12 @@ class PipelineOrchestrator:
     ) -> TaskSession:
         """Create a PENDING session from a pre-built ``LectureDTC`` and dispatch the agent loop."""
         self._validate_budgets(max_draft_attempts, max_patch_attempts)
-        resolved_policy = hitl_policy or self._default_hitl_policy
+        runtime_config = await self._resolve_runtime_config()
+        resolved_policy = hitl_policy or (
+            self._build_hitl_policy_from_runtime(runtime_config)
+            if runtime_config is not None
+            else self._default_hitl_policy
+        )
         self._validate_policy_for_graph(resolved_policy)
 
         session = await self.session_manager.create_session(
@@ -316,6 +333,8 @@ class PipelineOrchestrator:
             lecture=lecture,
         )
         self._policies[session.session_id] = resolved_policy
+        if runtime_config is not None:
+            self._session_runtime_configs[session.session_id] = runtime_config
         await self._notify_session_transition(session)
 
         self._spawn_task(
@@ -327,6 +346,7 @@ class PipelineOrchestrator:
                 policy=resolved_policy,
                 max_draft_attempts=max_draft_attempts,
                 max_patch_attempts=max_patch_attempts,
+                runtime_config=runtime_config,
             ),
         )
         return session
@@ -702,7 +722,12 @@ class PipelineOrchestrator:
         self._ensure_not_running(session_id)
 
         existing = await self.session_manager.get_session(session_id)
-        resolved_policy = hitl_policy or self._policies.get(session_id, self._default_hitl_policy)
+        runtime_config = await self._resolve_runtime_config()
+        resolved_policy = hitl_policy or (
+            self._build_hitl_policy_from_runtime(runtime_config)
+            if runtime_config is not None
+            else self._policies.get(session_id, self._default_hitl_policy)
+        )
         self._validate_policy_for_graph(resolved_policy)
 
         updated_course_metadata = existing.course_metadata
@@ -728,6 +753,8 @@ class PipelineOrchestrator:
         )
 
         self._policies[session_id] = resolved_policy
+        if runtime_config is not None:
+            self._session_runtime_configs[session_id] = runtime_config
         await self._notify_session_transition(reset_session)
 
         if reset_session.video_path is not None:
@@ -741,6 +768,7 @@ class PipelineOrchestrator:
                     policy=resolved_policy,
                     max_draft_attempts=max_draft_attempts,
                     max_patch_attempts=max_patch_attempts,
+                    runtime_config=runtime_config,
                 ),
             )
             return reset_session
@@ -755,6 +783,7 @@ class PipelineOrchestrator:
                     policy=resolved_policy,
                     max_draft_attempts=max_draft_attempts,
                     max_patch_attempts=max_patch_attempts,
+                    runtime_config=runtime_config,
                 ),
             )
             return reset_session
@@ -848,6 +877,7 @@ class PipelineOrchestrator:
         policy: HitlPolicy,
         max_draft_attempts: int,
         max_patch_attempts: int,
+        runtime_config: RuntimeConfig | None = None,
     ) -> TaskSession:
         try:
             async with self._acquire_slot():
@@ -862,9 +892,14 @@ class PipelineOrchestrator:
                         SessionStatus.PREPROCESSING,
                         reason="Starting lecture preprocessing",
                     )
+                    prep_kwargs: dict[str, Any] = {"course_metadata": course_metadata}
+                    if runtime_config is not None:
+                        prep_kwargs["fps"] = runtime_config.fps
+                        prep_kwargs["batch_duration"] = runtime_config.segment_duration
+                        prep_kwargs["multimodal_model"] = runtime_config.multimodal_model
                     prep_result = await self._preprocessor.process(
                         video_path,
-                        course_metadata=course_metadata,
+                        **prep_kwargs,
                     )
 
                     if policy.pause_after_preprocessing:
@@ -894,6 +929,7 @@ class PipelineOrchestrator:
                             max_draft_attempts=max_draft_attempts,
                             max_patch_attempts=max_patch_attempts,
                         ),
+                        runtime_config=runtime_config,
                     )
         except asyncio.CancelledError:
             await self._mark_failed_if_active(
@@ -919,6 +955,7 @@ class PipelineOrchestrator:
         policy: HitlPolicy,
         max_draft_attempts: int,
         max_patch_attempts: int,
+        runtime_config: RuntimeConfig | None = None,
     ) -> TaskSession:
         try:
             async with self._acquire_slot():
@@ -944,6 +981,7 @@ class PipelineOrchestrator:
                             max_draft_attempts=max_draft_attempts,
                             max_patch_attempts=max_patch_attempts,
                         ),
+                        runtime_config=runtime_config,
                     )
         except asyncio.CancelledError:
             await self._mark_failed_if_active(
@@ -968,11 +1006,14 @@ class PipelineOrchestrator:
         lecture: LectureDTC,
         policy: HitlPolicy,
         graph_input: ConspectState | None,
+        runtime_config: RuntimeConfig | None = None,
     ) -> TaskSession:
+        resolved_runtime = runtime_config or self._session_runtime_configs.get(session_id)
         config = self._build_graph_config(
             thread_id,
             session_id=session_id,
             lecture=lecture,
+            runtime_config=resolved_runtime,
         )
         runtime_before, runtime_after = (
             self._resolve_runtime_interrupts(policy, lecture)
@@ -1414,14 +1455,42 @@ class PipelineOrchestrator:
 
         return updated_lecture, injected, resolved_as_node
 
+    async def _resolve_runtime_config(self) -> RuntimeConfig | None:
+        if self._runtime_config_store is None:
+            return None
+        return await self._runtime_config_store.get_config()
+
+    def _build_hitl_policy_from_runtime(self, runtime_config: RuntimeConfig) -> HitlPolicy:
+        return HitlPolicy(
+            pause_after_preprocessing=runtime_config.hitl_pause_after_preprocessing,
+            pause_on_low_confidence=runtime_config.hitl_pause_on_low_confidence,
+            pause_before_compile_on_ambiguous_math=(
+                runtime_config.hitl_pause_before_compile_on_ambiguous_math
+            ),
+            confidence_threshold=runtime_config.hitl_confidence_threshold,
+            pause_on_unresolved_critique=runtime_config.hitl_pause_on_unresolved_critique,
+            pause_before_completion=runtime_config.hitl_pause_before_completion,
+            interrupt_before=self._default_hitl_policy.interrupt_before,
+            interrupt_after=self._default_hitl_policy.interrupt_after,
+        )
+
     @staticmethod
     def _build_graph_config(
         thread_id: str,
         *,
         session_id: str | None = None,
         lecture: LectureDTC | None = None,
+        runtime_config: RuntimeConfig | None = None,
     ) -> dict[str, Any]:
-        config: dict[str, Any] = {"configurable": {"thread_id": thread_id}}
+        configurable: dict[str, Any] = {"thread_id": thread_id}
+        if runtime_config is not None:
+            configurable["drafting_model"] = runtime_config.llm_drafting_model
+            configurable["drafting_temperature"] = runtime_config.llm_drafting_temperature
+            configurable["critic_model"] = runtime_config.llm_critic_model
+            configurable["critic_temperature"] = runtime_config.llm_critic_temperature
+            configurable["patcher_model"] = runtime_config.llm_patcher_model
+            configurable["patcher_temperature"] = runtime_config.llm_patcher_temperature
+        config: dict[str, Any] = {"configurable": configurable}
         callbacks = build_langgraph_callbacks()
         if callbacks:
             config["callbacks"] = callbacks

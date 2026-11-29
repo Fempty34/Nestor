@@ -10,10 +10,17 @@ from nestor.core.config.llm import (
     OpenRouterConfig,
 )
 from nestor.core.config.multimodal import GeminiPreprocessConfig
+from nestor.core.config.runtime import (
+    RUNTIME_CONFIG_WHITELIST,
+    RuntimeConfig,
+    RuntimeConfigProvider,
+    RuntimeConfigUpdate,
+)
 from nestor.core.config.telemetry import LangfuseConfig
 from nestor.core.config.video import VideoConfig
 
 __all__ = [
+    "RUNTIME_CONFIG_WHITELIST",
     "BaseLlmConfig",
     "DatabaseConfig",
     "FFmpegConfig",
@@ -22,6 +29,9 @@ __all__ = [
     "LangfuseConfig",
     "LlmSettings",
     "OpenRouterConfig",
+    "RuntimeConfig",
+    "RuntimeConfigProvider",
+    "RuntimeConfigUpdate",
     "TectonicConfig",
     "VideoConfig",
     "to_asyncpg_url",

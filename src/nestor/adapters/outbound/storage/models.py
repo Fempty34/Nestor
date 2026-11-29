@@ -173,3 +173,19 @@ class SessionModel(Base):
             error_message=self.error_message,
             state_history=[SessionStateEvent.model_validate(ev) for ev in self.state_history],
         )
+
+
+class RuntimeConfigModel(Base):
+    """Persistent key-value override for a whitelisted mutable runtime setting."""
+
+    __tablename__ = "runtime_configs"
+
+    key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    value: Mapped[Any] = mapped_column(JSON_VARIANT, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+    )
+    updated_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
