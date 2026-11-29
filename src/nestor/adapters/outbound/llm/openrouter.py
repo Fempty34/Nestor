@@ -14,6 +14,10 @@ from tenacity import (
     wait_random_exponential,
 )
 
+from nestor.adapters.outbound.telemetry.langfuse import (
+    extract_openai_usage,
+    observe_llm_generation,
+)
 from nestor.core.config.llm import OpenRouterConfig
 from nestor.ports.llm import (
     LlmAuthenticationError,
@@ -86,10 +90,22 @@ class OpenRouterClient:
             except Exception as err:
                 raise self._translate_error(err) from err
 
-        response = await self._execute_with_retry(_call)
-        choice = response.choices[0]
-        content = choice.message.content or ""
-        finish_reason = choice.finish_reason or "stop"
+        with observe_llm_generation(
+            name="openrouter.generate",
+            model=target_model,
+            input_data=messages,
+            model_parameters={"temperature": temperature, "max_tokens": max_tokens},
+        ) as generation:
+            response = await self._execute_with_retry(_call)
+            choice = response.choices[0]
+            content = choice.message.content or ""
+            finish_reason = choice.finish_reason or "stop"
+            if generation is not None:
+                generation.update(
+                    output=content,
+                    usage_details=extract_openai_usage(response),
+                    metadata={"finish_reason": finish_reason},
+                )
 
         return LlmResponse[str](
             content=content,
@@ -124,23 +140,42 @@ class OpenRouterClient:
             except Exception as err:
                 raise self._translate_error(err) from err
 
-        response = await self._execute_with_retry(_call)
-        choice = response.choices[0]
-        raw_text = choice.message.content or ""
-        finish_reason = choice.finish_reason or "stop"
+        with observe_llm_generation(
+            name="openrouter.generate_structured",
+            model=target_model,
+            input_data=messages,
+            model_parameters={"temperature": temperature, "max_tokens": max_tokens},
+            metadata={"response_model": response_model.__name__},
+        ) as generation:
+            response = await self._execute_with_retry(_call)
+            choice = response.choices[0]
+            raw_text = choice.message.content or ""
+            finish_reason = choice.finish_reason or "stop"
 
-        parsed: T
-        if hasattr(choice.message, "parsed") and isinstance(choice.message.parsed, response_model):
-            parsed = choice.message.parsed
-        else:
-            try:
-                parsed = response_model.model_validate_json(raw_text)
-            except Exception as err:
-                msg = (
-                    f"Failed to parse OpenRouter output into schema "
-                    f"{response_model.__name__}: {err}"
+            parsed: T
+            if hasattr(choice.message, "parsed") and isinstance(
+                choice.message.parsed, response_model
+            ):
+                parsed = choice.message.parsed
+            else:
+                try:
+                    parsed = response_model.model_validate_json(raw_text)
+                except Exception as err:
+                    msg = (
+                        f"Failed to parse OpenRouter output into schema "
+                        f"{response_model.__name__}: {err}"
+                    )
+                    raise LlmSchemaValidationError(msg) from err
+
+            if generation is not None:
+                generation.update(
+                    output=raw_text,
+                    usage_details=extract_openai_usage(response),
+                    metadata={
+                        "finish_reason": finish_reason,
+                        "response_model": response_model.__name__,
+                    },
                 )
-                raise LlmSchemaValidationError(msg) from err
 
         return LlmResponse[T](
             content=raw_text,

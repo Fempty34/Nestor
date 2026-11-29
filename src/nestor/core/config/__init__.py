@@ -10,6 +10,7 @@ from nestor.core.config.llm import (
     OpenRouterConfig,
 )
 from nestor.core.config.multimodal import GeminiPreprocessConfig
+from nestor.core.config.telemetry import LangfuseConfig
 from nestor.core.config.video import VideoConfig
 
 __all__ = [
@@ -18,6 +19,7 @@ __all__ = [
     "FFmpegConfig",
     "GeminiConfig",
     "GeminiPreprocessConfig",
+    "LangfuseConfig",
     "LlmSettings",
     "OpenRouterConfig",
     "TectonicConfig",

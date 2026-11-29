@@ -13,6 +13,10 @@ from tenacity import (
     wait_random_exponential,
 )
 
+from nestor.adapters.outbound.telemetry.langfuse import (
+    extract_gemini_usage,
+    observe_llm_generation,
+)
 from nestor.core.config.llm import GeminiConfig
 from nestor.ports.llm import (
     LlmAuthenticationError,
@@ -77,9 +81,21 @@ class GeminiClient:
             except Exception as err:
                 raise self._translate_error(err) from err
 
-        response = await self._execute_with_retry(_call)
-        content = response.text or ""
-        finish_reason = self._extract_finish_reason(response)
+        with observe_llm_generation(
+            name="gemini.generate",
+            model=target_model,
+            input_data={"system_instruction": system_instruction, "prompt": prompt},
+            model_parameters={"temperature": temperature, "max_tokens": max_tokens},
+        ) as generation:
+            response = await self._execute_with_retry(_call)
+            content = response.text or ""
+            finish_reason = self._extract_finish_reason(response)
+            if generation is not None:
+                generation.update(
+                    output=content,
+                    usage_details=extract_gemini_usage(response),
+                    metadata={"finish_reason": finish_reason},
+                )
 
         return LlmResponse[str](
             content=content,
@@ -118,19 +134,36 @@ class GeminiClient:
             except Exception as err:
                 raise self._translate_error(err) from err
 
-        response = await self._execute_with_retry(_call)
+        with observe_llm_generation(
+            name="gemini.generate_structured",
+            model=target_model,
+            input_data={"system_instruction": system_instruction, "prompt": prompt},
+            model_parameters={"temperature": temperature, "max_tokens": max_tokens},
+            metadata={"response_model": response_model.__name__},
+        ) as generation:
+            response = await self._execute_with_retry(_call)
 
-        finish_reason = self._extract_finish_reason(response)
-        raw_text = response.text or ""
-        parsed: T
-        if isinstance(response.parsed, response_model):
-            parsed = response.parsed
-        else:
-            try:
-                parsed = response_model.model_validate_json(raw_text)
-            except Exception as err:
-                msg = f"Failed to parse Gemini output into schema {response_model.__name__}: {err}"
-                raise LlmSchemaValidationError(msg) from err
+            finish_reason = self._extract_finish_reason(response)
+            raw_text = response.text or ""
+            parsed: T
+            if isinstance(response.parsed, response_model):
+                parsed = response.parsed
+            else:
+                try:
+                    parsed = response_model.model_validate_json(raw_text)
+                except Exception as err:
+                    msg = f"Failed to parse Gemini output into schema {response_model.__name__}: {err}"
+                    raise LlmSchemaValidationError(msg) from err
+
+            if generation is not None:
+                generation.update(
+                    output=raw_text,
+                    usage_details=extract_gemini_usage(response),
+                    metadata={
+                        "finish_reason": finish_reason,
+                        "response_model": response_model.__name__,
+                    },
+                )
 
         return LlmResponse[T](
             content=raw_text,

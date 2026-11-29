@@ -11,6 +11,12 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph.state import CompiledStateGraph
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from nestor.adapters.outbound.telemetry.langfuse import (
+    build_langgraph_callbacks,
+    build_langgraph_trace_metadata,
+    build_lecture_trace_attributes,
+    langfuse_trace_scope,
+)
 from nestor.domain.contracts.dtc import CourseMetadata, LectureDTC
 from nestor.pipeline.conspect.graph import (
     DEFAULT_MAX_DRAFT_ATTEMPTS,
@@ -583,13 +589,19 @@ class PipelineOrchestrator:
                 if key != "lecture":
                     initial_state[key] = value  # type: ignore[literal-required]
 
-            return await self._run_conspect_stage(
+            with langfuse_trace_scope(
                 session_id=session_id,
                 thread_id=session.thread_id,
                 lecture=updated_lecture,
-                policy=policy,
-                graph_input=initial_state,
-            )
+                trace_name="nestor.resume",
+            ):
+                return await self._run_conspect_stage(
+                    session_id=session_id,
+                    thread_id=session.thread_id,
+                    lecture=updated_lecture,
+                    policy=policy,
+                    graph_input=initial_state,
+                )
 
         # Case 2: LangGraph paused mid-execution on a checkpointer interrupt.
         if pending_nodes:
@@ -625,13 +637,19 @@ class PipelineOrchestrator:
                     state_update=injected_state,
                 )
 
-            return await self._run_conspect_stage(
+            with langfuse_trace_scope(
                 session_id=session_id,
                 thread_id=session.thread_id,
                 lecture=updated_lecture,
-                policy=policy,
-                graph_input=None,
-            )
+                trace_name="nestor.resume",
+            ):
+                return await self._run_conspect_stage(
+                    session_id=session_id,
+                    thread_id=session.thread_id,
+                    lecture=updated_lecture,
+                    policy=policy,
+                    graph_input=None,
+                )
 
         # Case 3: Post-loop HITL edit or explicit recompilation requested.
         if edited_tex is not None or recompile:
@@ -833,44 +851,50 @@ class PipelineOrchestrator:
     ) -> TaskSession:
         try:
             async with self._acquire_slot():
-                await self._transition(
-                    session_id,
-                    SessionStatus.PREPROCESSING,
-                    reason="Starting lecture preprocessing",
-                )
-                prep_result = await self._preprocessor.process(
-                    video_path,
-                    course_metadata=course_metadata,
-                )
-
-                if policy.pause_after_preprocessing:
-                    return await self._transition(
-                        session_id,
-                        SessionStatus.HITL_PAUSE,
-                        reason="Manual review requested after preprocessing",
-                        lecture=prep_result.lecture,
-                        preprocessing_telemetry=prep_result.telemetry,
-                        hitl_reason="Manual review requested after preprocessing.",
-                    )
-
-                await self._transition(
-                    session_id,
-                    SessionStatus.AGENT_LOOP,
-                    reason="Preprocessing complete; starting conspect agent loop",
-                    lecture=prep_result.lecture,
-                    preprocessing_telemetry=prep_result.telemetry,
-                )
-                return await self._run_conspect_stage(
+                with langfuse_trace_scope(
                     session_id=session_id,
                     thread_id=thread_id,
-                    lecture=prep_result.lecture,
-                    policy=policy,
-                    graph_input=create_initial_conspect_state(
-                        prep_result.lecture,
-                        max_draft_attempts=max_draft_attempts,
-                        max_patch_attempts=max_patch_attempts,
-                    ),
-                )
+                    course_metadata=course_metadata,
+                    trace_name="nestor.pipeline",
+                ):
+                    await self._transition(
+                        session_id,
+                        SessionStatus.PREPROCESSING,
+                        reason="Starting lecture preprocessing",
+                    )
+                    prep_result = await self._preprocessor.process(
+                        video_path,
+                        course_metadata=course_metadata,
+                    )
+
+                    if policy.pause_after_preprocessing:
+                        return await self._transition(
+                            session_id,
+                            SessionStatus.HITL_PAUSE,
+                            reason="Manual review requested after preprocessing",
+                            lecture=prep_result.lecture,
+                            preprocessing_telemetry=prep_result.telemetry,
+                            hitl_reason="Manual review requested after preprocessing.",
+                        )
+
+                    await self._transition(
+                        session_id,
+                        SessionStatus.AGENT_LOOP,
+                        reason="Preprocessing complete; starting conspect agent loop",
+                        lecture=prep_result.lecture,
+                        preprocessing_telemetry=prep_result.telemetry,
+                    )
+                    return await self._run_conspect_stage(
+                        session_id=session_id,
+                        thread_id=thread_id,
+                        lecture=prep_result.lecture,
+                        policy=policy,
+                        graph_input=create_initial_conspect_state(
+                            prep_result.lecture,
+                            max_draft_attempts=max_draft_attempts,
+                            max_patch_attempts=max_patch_attempts,
+                        ),
+                    )
         except asyncio.CancelledError:
             await self._mark_failed_if_active(
                 session_id,
@@ -898,23 +922,29 @@ class PipelineOrchestrator:
     ) -> TaskSession:
         try:
             async with self._acquire_slot():
-                await self._transition(
-                    session_id,
-                    SessionStatus.AGENT_LOOP,
-                    reason="Starting conspect agent loop from provided LectureDTC",
-                    lecture=lecture,
-                )
-                return await self._run_conspect_stage(
+                with langfuse_trace_scope(
                     session_id=session_id,
                     thread_id=thread_id,
                     lecture=lecture,
-                    policy=policy,
-                    graph_input=create_initial_conspect_state(
-                        lecture,
-                        max_draft_attempts=max_draft_attempts,
-                        max_patch_attempts=max_patch_attempts,
-                    ),
-                )
+                    trace_name="nestor.conspect",
+                ):
+                    await self._transition(
+                        session_id,
+                        SessionStatus.AGENT_LOOP,
+                        reason="Starting conspect agent loop from provided LectureDTC",
+                        lecture=lecture,
+                    )
+                    return await self._run_conspect_stage(
+                        session_id=session_id,
+                        thread_id=thread_id,
+                        lecture=lecture,
+                        policy=policy,
+                        graph_input=create_initial_conspect_state(
+                            lecture,
+                            max_draft_attempts=max_draft_attempts,
+                            max_patch_attempts=max_patch_attempts,
+                        ),
+                    )
         except asyncio.CancelledError:
             await self._mark_failed_if_active(
                 session_id,
@@ -939,7 +969,11 @@ class PipelineOrchestrator:
         policy: HitlPolicy,
         graph_input: ConspectState | None,
     ) -> TaskSession:
-        config = self._build_graph_config(thread_id)
+        config = self._build_graph_config(
+            thread_id,
+            session_id=session_id,
+            lecture=lecture,
+        )
         runtime_before, runtime_after = (
             self._resolve_runtime_interrupts(policy, lecture)
             if graph_input is not None
@@ -1381,8 +1415,24 @@ class PipelineOrchestrator:
         return updated_lecture, injected, resolved_as_node
 
     @staticmethod
-    def _build_graph_config(thread_id: str) -> dict[str, Any]:
-        return {"configurable": {"thread_id": thread_id}}
+    def _build_graph_config(
+        thread_id: str,
+        *,
+        session_id: str | None = None,
+        lecture: LectureDTC | None = None,
+    ) -> dict[str, Any]:
+        config: dict[str, Any] = {"configurable": {"thread_id": thread_id}}
+        callbacks = build_langgraph_callbacks()
+        if callbacks:
+            config["callbacks"] = callbacks
+        if session_id is not None:
+            attrs = build_lecture_trace_attributes(
+                session_id=session_id,
+                thread_id=thread_id,
+                lecture=lecture,
+            )
+            config["metadata"] = build_langgraph_trace_metadata(attrs)
+        return config
 
     @staticmethod
     def _validate_budgets(max_draft_attempts: int, max_patch_attempts: int) -> None:
