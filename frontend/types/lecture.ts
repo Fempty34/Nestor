@@ -296,3 +296,16 @@ export interface UploadLecturePayload {
   courseId: string
   file: File
 }
+
+export type ReviewDecision = 'pending' | 'accepted' | 'overridden'
+
+export interface HitlSubmissionInput {
+  approved?: boolean
+  editedTex?: string | null
+  blockOverrides?: DTCBlockOverrideDto[]
+  approveCritique?: boolean
+  critiqueOverride?: CritiqueReportDto | null
+  humanNotes?: string | null
+  recompile?: boolean
+  reason?: string | null
+}
