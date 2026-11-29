@@ -66,6 +66,46 @@ CRITICAL INSTRUCTIONS:
 """
 
 
+class _GeminiTimeRange(BaseModel):
+    """Gemini-compatible time interval schema (avoids JSON Schema exclusiveMinimum)."""
+
+    start: float = Field(ge=0.0, description="Start offset in seconds from lecture start.")
+    end: float = Field(ge=0.0, description="End offset in seconds (> start).")
+
+
+class _GeminiBlockMetadata(BaseModel):
+    """Gemini-compatible extraction metadata schema."""
+
+    confidence: float = Field(
+        ge=0.0,
+        le=1.0,
+        description="Aggregated extraction confidence score (0.0 to 1.0).",
+    )
+    has_formula: bool = Field(
+        default=False,
+        description="Flag indicating detection of mathematical formulas on the blackboard.",
+    )
+
+
+class _GeminiDTCBlock(BaseModel):
+    """Gemini-compatible DTC block schema for structured output generation."""
+
+    index: int = Field(ge=0, description="0-based monotonically increasing block sequence number.")
+    time_range: _GeminiTimeRange = Field(description="Exact temporal interval for this block.")
+    board_content: str = Field(default="", description="Raw LaTeX/text extracted from the board.")
+    lector_speech: str = Field(default="", description="Speech transcript for this time window.")
+    metadata: _GeminiBlockMetadata = Field(description="Extraction metrics.")
+
+
+class _GeminiDTCBatchResponse(BaseModel):
+    """Gemini-compatible structured response schema (no exclusiveMinimum)."""
+
+    blocks: list[_GeminiDTCBlock] = Field(
+        default_factory=list,
+        description="Chronologically ordered sequence of extracted DTC lecture blocks.",
+    )
+
+
 class DTCBatchExtractionResponse(BaseModel):
     """Structured response container containing validated DTC blocks extracted by Gemini."""
 
@@ -304,7 +344,7 @@ class GeminiMultimodalBatchExtractor:
             system_instruction=MULTIMODAL_PREPROCESS_SYSTEM_INSTRUCTION,
             temperature=0.0,
             response_mime_type="application/json",
-            response_schema=DTCBatchExtractionResponse,
+            response_schema=_GeminiDTCBatchResponse,
         )
 
         contents: list[Any] = [*files, prompt]
@@ -429,7 +469,7 @@ class GeminiMultimodalBatchExtractor:
     @staticmethod
     def _extract_raw_blocks(response: types.GenerateContentResponse) -> list[Any]:
         """Extract structured block containers from GenerateContentResponse."""
-        if isinstance(response.parsed, DTCBatchExtractionResponse):
+        if isinstance(response.parsed, (_GeminiDTCBatchResponse, DTCBatchExtractionResponse)):
             return list(response.parsed.blocks)
 
         if isinstance(response.parsed, list):

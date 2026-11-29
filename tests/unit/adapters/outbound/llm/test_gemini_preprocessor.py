@@ -292,6 +292,15 @@ class TestStructuredPromptAndInstructions:
         assert "has_formula" in instruction
         assert "monotonicity" in instruction
 
+    def test_response_schema_compatible_with_genai_sdk(self) -> None:
+        """Verify the response schema converts via google-genai t_schema without exclusiveMinimum."""
+        from google.genai import _transformers as t
+
+        from nestor.adapters.outbound.llm.gemini_preprocessor import _GeminiDTCBatchResponse
+
+        schema = t.t_schema(None, _GeminiDTCBatchResponse)
+        assert schema.type == types.Type.OBJECT
+
     def test_build_extraction_prompt_formats_batch_context(self) -> None:
         """Verify prompt builder embeds formatted range, duration, and asset counts."""
         time_range = TimeRange(start=300.0, end=600.0)
