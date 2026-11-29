@@ -38,7 +38,7 @@ export function LectureDashboard() {
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div>
             <div className="flex flex-wrap items-baseline gap-2"><h2 id="pipeline-heading" className="text-sm font-medium">Recent Processing Pipelines</h2><span className="text-xs text-muted-foreground">{visibleLectures.length} {courseTitle ? `in ${courseTitle}` : 'total'}</span></div>
-            <p className="mt-1 text-xs text-muted-foreground">Track each recording from transcription through LaTeX export.</p>
+            <p className="mt-1 text-xs text-muted-foreground">Track each recording from preprocessing and drafting through verified LaTeX export.</p>
           </div>
           <Button variant="ghost" size="sm" onClick={() => void refresh()} className="h-7 gap-1.5 text-xs text-muted-foreground"><RefreshCw className="size-3.5" />Refresh</Button>
         </div>
@@ -53,7 +53,7 @@ export function LectureDashboard() {
         {(error || loadFailed) && <p role="alert" className="rounded-md border border-destructive/20 bg-destructive/5 px-3 py-2 text-xs text-red-300">{error || 'Course list could not be refreshed.'}</p>}
         {loading ? <div className="flex items-center justify-center gap-2 rounded-lg border border-dashed py-12 text-sm text-muted-foreground"><LoaderCircle className="size-4 animate-spin" />Loading lecture jobs…</div> : visibleLectures.length ? <ul className="flex flex-col gap-2">{visibleLectures.map((lecture) => <li key={lecture.id}><PipelineCard lecture={lecture} course={courses.find((course) => course.id === lecture.courseId)} onRetry={retry} onReplace={replace} onDownload={downloadLecturePdf} /></li>)}</ul> : <div className="rounded-lg border border-dashed px-4 py-12 text-center"><Activity className="mx-auto size-5 text-muted-foreground" /><p className="mt-3 text-sm font-medium">No lectures here yet</p><p className="mt-1 text-xs text-muted-foreground">Upload a lecture to see its processing pipeline.</p><a href="#upload-heading" className="mt-3 inline-flex items-center gap-1 text-xs text-primary">Upload a lecture <ArrowUpRight className="size-3" /></a></div>}
       </section>
-      <p className="text-center text-[11px] text-muted-foreground">Processing updates automatically every few seconds.</p>
+      <p className="text-center text-[11px] text-muted-foreground">Live pipeline updates stream automatically via WebSocket.</p>
     </main>
   </div>
 }
