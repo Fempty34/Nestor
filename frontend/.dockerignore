@@ -1,0 +1,16 @@
+node_modules/
+.next/
+out/
+.env
+.env*.local
+.turbo/
+.vercel/
+.git/
+*.tsbuildinfo
+next-env.d.ts
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.DS_Store
+Thumbs.db

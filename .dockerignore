@@ -1,0 +1,47 @@
+# Version control & editor metadata
+.git/
+.gitignore
+.githooks/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Python virtualenvs, caches & test artifacts
+.venv/
+venv/
+ENV/
+env/
+.uv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+__pycache__/
+*.py[cod]
+*$py.class
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# Frontend workspace (built via frontend/Dockerfile)
+frontend/
+
+# Documentation & local agent/test files
+docs/
+tests/
+.agents/
+*.sqlite
+*.sqlite3
+.env
+.env.*
+!.env.example
+data/
+*.mp4
+*.mkv
+*.mov
+*.webm
+*.wav
+*.mp3
+*.pdf
