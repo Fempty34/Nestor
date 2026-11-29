@@ -2,6 +2,7 @@
 
 from nestor.core.config.audio import FFmpegConfig
 from nestor.core.config.compiler import TectonicConfig
+from nestor.core.config.database import DatabaseConfig, to_asyncpg_url, to_psycopg_url
 from nestor.core.config.llm import (
     BaseLlmConfig,
     GeminiConfig,
@@ -13,6 +14,7 @@ from nestor.core.config.video import VideoConfig
 
 __all__ = [
     "BaseLlmConfig",
+    "DatabaseConfig",
     "FFmpegConfig",
     "GeminiConfig",
     "GeminiPreprocessConfig",
@@ -20,4 +22,6 @@ __all__ = [
     "OpenRouterConfig",
     "TectonicConfig",
     "VideoConfig",
+    "to_asyncpg_url",
+    "to_psycopg_url",
 ]

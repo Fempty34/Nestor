@@ -44,6 +44,7 @@ from nestor.pipeline.session import (
     SessionAlreadyRunningError,
     SessionManager,
     SessionStatus,
+    SessionStore,
     TaskSession,
 )
 from nestor.ports.compiler import LatexError, TexCompiler
@@ -165,7 +166,7 @@ class PipelineOrchestrator:
     def __init__(
         self,
         *,
-        session_manager: SessionManager | None = None,
+        session_manager: SessionStore | None = None,
         preprocessor: LecturePreprocessor | None = None,
         conspect_graph: CompiledStateGraph[ConspectState, Any, ConspectState, ConspectState]
         | None = None,
@@ -233,6 +234,10 @@ class PipelineOrchestrator:
         """Detach a previously registered event observer."""
         with contextlib.suppress(ValueError):
             self._observers.remove(observer)
+
+    def attach_checkpointer(self, checkpointer: BaseCheckpointSaver[Any]) -> None:
+        """Attach or replace the LangGraph checkpointer on the compiled conspect graph."""
+        self._conspect_graph.checkpointer = checkpointer
 
     @property
     def active_task_count(self) -> int:

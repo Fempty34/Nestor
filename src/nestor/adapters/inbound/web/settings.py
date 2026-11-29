@@ -125,6 +125,36 @@ class WebServerSettings(BaseSettings):
         default=False,
         description="Default HitlPolicy flag to pause before completion for human review.",
     )
+    database_url: str | None = Field(
+        default=None,
+        description=(
+            "Optional PostgreSQL connection string for persistent sessions, courses, "
+            "and LangGraph PostgresSaver checkpoints. Uses in-memory storage when None."
+        ),
+    )
+    db_pool_size: int = Field(
+        default=5,
+        ge=1,
+        description="SQLAlchemy / psycopg base connection pool size.",
+    )
+    db_max_overflow: int = Field(
+        default=10,
+        ge=0,
+        description="Maximum overflow connections for SQLAlchemy async engine.",
+    )
+    db_pool_timeout: float = Field(
+        default=30.0,
+        gt=0.0,
+        description="Connection pool checkout timeout in seconds.",
+    )
+    db_echo: bool = Field(
+        default=False,
+        description="Emit SQLAlchemy SQL statements to logs.",
+    )
+    auto_run_migrations: bool = Field(
+        default=False,
+        description="Automatically run Alembic 'upgrade head' on app startup when database_url is set.",
+    )
 
     @field_validator("pipeline_mode", mode="before")
     @classmethod
