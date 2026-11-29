@@ -14,9 +14,15 @@ from psycopg_pool import AsyncConnectionPool
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from nestor.adapters.inbound.web.broadcaster import EventBroadcaster
-from nestor.adapters.inbound.web.logging import configure_logging, set_nestor_log_level
+from nestor.adapters.inbound.web.logging import (
+    RingBufferLogHandler,
+    configure_logging,
+    get_log_buffer_handler,
+    set_nestor_log_level,
+)
 from nestor.adapters.inbound.web.middleware import register_middlewares
 from nestor.adapters.inbound.web.routes import (
+    admin_logs_router,
     config_router,
     courses_router,
     health_router,
@@ -117,6 +123,7 @@ def create_app(
     broadcaster: EventBroadcaster | None = None,
     course_repository: CourseRepository | None = None,
     runtime_config_store: RuntimeConfigStore | None = None,
+    log_buffer: RingBufferLogHandler | None = None,
 ) -> FastAPI:
     """Create and configure a FastAPI application instance.
 
@@ -125,7 +132,8 @@ def create_app(
     and ``EventBroadcaster`` instances cleanly.
     """
     resolved_settings = settings or get_settings()
-    configure_logging(resolved_settings)
+    configure_logging(resolved_settings, log_buffer=log_buffer)
+    resolved_log_buffer = log_buffer or get_log_buffer_handler()
 
     resolved_broadcaster = broadcaster or EventBroadcaster(
         max_queue_size=resolved_settings.ws_max_queue_size,
@@ -200,6 +208,7 @@ def create_app(
     )
     app.state.settings = resolved_settings
     app.state.broadcaster = resolved_broadcaster
+    app.state.log_buffer = resolved_log_buffer
     app.state.orchestrator = resolved_orchestrator
     app.state.owns_orchestrator = owns_orchestrator
     app.state.course_repository = resolved_course_repo
@@ -218,6 +227,7 @@ def create_app(
     app.include_router(ws_router)
 
     api_v1_router = APIRouter(prefix="/api/v1")
+    api_v1_router.include_router(admin_logs_router)
     api_v1_router.include_router(config_router)
     api_v1_router.include_router(courses_router)
     api_v1_router.include_router(sessions_router)
