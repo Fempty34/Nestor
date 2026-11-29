@@ -85,6 +85,11 @@ class WebServerSettings(BaseSettings):
 
     log_level: LogLevel = Field(default=LogLevel.INFO)
     log_format: LogFormat = Field(default=LogFormat.TEXT)
+    log_buffer_capacity: int = Field(
+        default=1000,
+        ge=1,
+        description="Maximum number of structured log records retained in the admin ring buffer.",
+    )
 
     ws_max_queue_size: int = Field(
         default=256,

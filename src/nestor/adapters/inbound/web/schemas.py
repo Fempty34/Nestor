@@ -6,6 +6,7 @@ from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from nestor.adapters.inbound.web.logging import LogEntry
 from nestor.pipeline.conspect.state import (
     AmbiguousMathSection,
     ConspectStatus,
@@ -45,6 +46,7 @@ class WebSocketEventType(StrEnum):
     AGENT_STATE = "agent_state"
     COMPILER_LOG = "compiler_log"
     DRAFT_LATEX_SNAPSHOT = "draft_latex_snapshot"
+    LOG = "log"
     ERROR = "error"
     PONG = "pong"
 
@@ -343,3 +345,42 @@ class CoursesResponse(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     courses: list[CourseItem] = Field(default_factory=list)
+
+
+class AdminLogsResponse(BaseModel):
+    """Paginated response returned by ``GET /api/v1/admin/logs``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    items: list[LogEntry] = Field(default_factory=list)
+    total: int = Field(ge=0)
+    limit: int = Field(ge=1)
+    offset: int = Field(ge=0)
+    has_more: bool
+    buffer_capacity: int = Field(ge=1)
+
+
+class LogStreamEvent(BaseModel):
+    """Real-time structured log record pushed over the admin logs WebSocket."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    type: Literal[WebSocketEventType.LOG] = WebSocketEventType.LOG
+    timestamp: datetime
+    level: str
+    logger: str
+    request_id: str = "-"
+    message: str
+    exception: str | None = None
+
+    @classmethod
+    def from_entry(cls, entry: LogEntry) -> Self:
+        """Build a WebSocket log stream event from a buffered ``LogEntry``."""
+        return cls(
+            timestamp=entry.timestamp,
+            level=entry.level,
+            logger=entry.logger,
+            request_id=entry.request_id,
+            message=entry.message,
+            exception=entry.exception,
+        )

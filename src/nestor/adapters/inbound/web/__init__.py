@@ -2,14 +2,21 @@
 
 from nestor.adapters.inbound.web.app import create_app
 from nestor.adapters.inbound.web.broadcaster import EventBroadcaster
-from nestor.adapters.inbound.web.logging import configure_logging, request_id_ctx
+from nestor.adapters.inbound.web.logging import (
+    LogEntry,
+    RingBufferLogHandler,
+    configure_logging,
+    request_id_ctx,
+)
 from nestor.adapters.inbound.web.middleware import RequestIdMiddleware
 from nestor.adapters.inbound.web.schemas import (
+    AdminLogsResponse,
     AgentStateEvent,
     CompilerLogEvent,
     DraftLatexSnapshotEvent,
     HealthResponse,
     HealthStatus,
+    LogStreamEvent,
     SessionDetailResponse,
     SessionOverrideRequest,
     SessionStatusEvent,
@@ -27,6 +34,7 @@ from nestor.adapters.inbound.web.settings import (
 )
 
 __all__ = [
+    "AdminLogsResponse",
     "AgentStateEvent",
     "CompilerLogEvent",
     "DraftLatexSnapshotEvent",
@@ -34,9 +42,12 @@ __all__ = [
     "EventBroadcaster",
     "HealthResponse",
     "HealthStatus",
+    "LogEntry",
     "LogFormat",
     "LogLevel",
+    "LogStreamEvent",
     "RequestIdMiddleware",
+    "RingBufferLogHandler",
     "SessionDetailResponse",
     "SessionOverrideRequest",
     "SessionStatusEvent",
