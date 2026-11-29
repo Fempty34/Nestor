@@ -22,6 +22,7 @@ from nestor.adapters.inbound.web.logging import (
 )
 from nestor.adapters.inbound.web.middleware import register_middlewares
 from nestor.adapters.inbound.web.routes import (
+    admin_config_router,
     admin_logs_router,
     admin_stats_router,
     config_router,
@@ -244,6 +245,7 @@ def create_app(
     app.include_router(ws_router)
 
     api_v1_router = APIRouter(prefix="/api/v1")
+    api_v1_router.include_router(admin_config_router)
     api_v1_router.include_router(admin_logs_router)
     api_v1_router.include_router(admin_stats_router)
     api_v1_router.include_router(config_router)

@@ -1,5 +1,6 @@
 """HTTP and WebSocket route definitions for the web adapter."""
 
+from nestor.adapters.inbound.web.routes.admin_config import router as admin_config_router
 from nestor.adapters.inbound.web.routes.admin_logs import router as admin_logs_router
 from nestor.adapters.inbound.web.routes.admin_stats import router as admin_stats_router
 from nestor.adapters.inbound.web.routes.config import router as config_router
@@ -9,6 +10,7 @@ from nestor.adapters.inbound.web.routes.sessions import router as sessions_route
 from nestor.adapters.inbound.web.routes.ws import router as ws_router
 
 __all__ = [
+    "admin_config_router",
     "admin_logs_router",
     "admin_stats_router",
     "config_router",

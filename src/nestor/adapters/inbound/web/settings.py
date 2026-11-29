@@ -4,7 +4,7 @@ from enum import StrEnum
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 import nestor
@@ -160,6 +160,14 @@ class WebServerSettings(BaseSettings):
         default=False,
         description="Automatically run Alembic 'upgrade head' on app startup when database_url is set.",
     )
+    admin_token: SecretStr | None = Field(
+        default=None,
+        description=(
+            "Optional shared secret token for /api/v1/admin/* endpoints "
+            "(via X-Admin-Token header or Authorization: Bearer <token>). "
+            "When None in production, admin endpoints reject all requests."
+        ),
+    )
 
     @field_validator("pipeline_mode", mode="before")
     @classmethod
@@ -183,6 +191,15 @@ class WebServerSettings(BaseSettings):
         """Accept case-insensitive lowercase enum values from environment variables."""
         if isinstance(value, str):
             return value.strip().lower()
+        return value
+
+    @field_validator("admin_token", mode="before")
+    @classmethod
+    def _normalize_admin_token(cls, value: object) -> object:
+        """Treat blank admin token strings as unset (None)."""
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned or None
         return value
 
     @field_validator("request_id_header")

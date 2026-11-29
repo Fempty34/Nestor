@@ -16,6 +16,7 @@ from fastapi import (
 )
 from starlette.requests import HTTPConnection
 
+from nestor.adapters.inbound.web.auth import require_admin_access
 from nestor.adapters.inbound.web.logging import LogEntry, RingBufferLogHandler
 from nestor.adapters.inbound.web.routes.ws import _is_ping_message
 from nestor.adapters.inbound.web.schemas import (
@@ -28,7 +29,11 @@ from nestor.adapters.inbound.web.settings import LogLevel
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/admin/logs", tags=["admin"])
+router = APIRouter(
+    prefix="/admin/logs",
+    tags=["admin"],
+    dependencies=[Depends(require_admin_access)],
+)
 
 WS_CLOSE_INVALID_FILTER = 4422
 _VALID_LEVELS: frozenset[str] = frozenset(lvl.value for lvl in LogLevel)
