@@ -4,7 +4,9 @@ import asyncio
 import shutil
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from pydantic import BaseModel
 
 from nestor.adapters.inbound.web.broadcaster import EventBroadcaster
@@ -26,6 +28,7 @@ from nestor.pipeline.conspect.nodes.drafting import build_canonical_preamble
 from nestor.pipeline.conspect.state import CritiqueIssue, CritiqueReport, CritiqueSeverity
 from nestor.pipeline.orchestrator import HitlPolicy, PipelineOrchestrator
 from nestor.pipeline.preprocessing import LecturePreprocessor
+from nestor.pipeline.session import SessionStore
 from nestor.ports.audio import AudioProcessingResult
 from nestor.ports.compiler import CompilationResult, LatexError, LatexErrorKind, TexCompiler
 from nestor.ports.llm import LlmResponse
@@ -388,11 +391,16 @@ def _resolve_demo_compiler(settings: WebServerSettings) -> TexCompiler:
 def build_orchestrator_for_settings(
     settings: WebServerSettings,
     broadcaster: EventBroadcaster,
+    *,
+    session_manager: SessionStore | None = None,
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
 ) -> PipelineOrchestrator:
     """Construct the ``PipelineOrchestrator`` configured for production or offline demo mode."""
     policy = build_hitl_policy_from_settings(settings)
     if settings.pipeline_mode == PipelineMode.PRODUCTION:
         return PipelineOrchestrator(
+            session_manager=session_manager,
+            checkpointer=checkpointer,
             default_hitl_policy=policy,
             event_observer=broadcaster,
         )
@@ -404,11 +412,13 @@ def build_orchestrator_for_settings(
         multimodal_extractor=_DemoMultimodalExtractor(delay),
     )
     return PipelineOrchestrator(
+        session_manager=session_manager,
         preprocessor=preprocessor,
         llm_client=_DemoDraftingLlmClient(delay),
         critic_llm_client=_DemoCriticLlmClient(delay),
         patcher_llm_client=_DemoPatcherLlmClient(delay),
         tex_compiler=_resolve_demo_compiler(settings),
+        checkpointer=checkpointer,
         default_hitl_policy=policy,
         event_observer=broadcaster,
     )

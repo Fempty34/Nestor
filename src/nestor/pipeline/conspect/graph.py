@@ -5,10 +5,15 @@ from typing import Any, Literal
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
+from psycopg import AsyncConnection
+from psycopg.rows import DictRow, dict_row
+from psycopg_pool import AsyncConnectionPool
 
+from nestor.core.config.database import to_psycopg_url
 from nestor.pipeline.conspect.nodes.critic import create_critic_node
 from nestor.pipeline.conspect.nodes.drafting import create_drafting_node
 from nestor.pipeline.conspect.nodes.patcher import create_patching_node
@@ -77,14 +82,50 @@ def normalize_interrupt_points(
     return normalized or None
 
 
+def create_checkpoint_serde() -> JsonPlusSerializer:
+    """Create the canonical JsonPlusSerializer allowing Nestor domain models and enums."""
+    return JsonPlusSerializer(allowed_msgpack_modules=CHECKPOINT_ALLOWED_TYPES)
+
+
 def create_memory_checkpointer() -> MemorySaver:
     """Create an in-memory checkpointer for local development and testing.
 
     Registers Nestor domain models and enums in JsonPlusSerializer so checkpoint
     round-trips remain clean even when LANGGRAPH_STRICT_MSGPACK is enabled.
     """
-    serde = JsonPlusSerializer(allowed_msgpack_modules=CHECKPOINT_ALLOWED_TYPES)
-    return MemorySaver(serde=serde)
+    return MemorySaver(serde=create_checkpoint_serde())
+
+
+def create_psycopg_pool(
+    conn_string: str,
+    *,
+    min_size: int = 1,
+    max_size: int = 10,
+) -> AsyncConnectionPool[AsyncConnection[DictRow]]:
+    """Create an unopened ``AsyncConnectionPool`` configured for LangGraph checkpoints."""
+    psycopg_dsn = to_psycopg_url(conn_string)
+    return AsyncConnectionPool(
+        conninfo=psycopg_dsn,
+        min_size=min_size,
+        max_size=max_size,
+        open=False,
+        kwargs={
+            "autocommit": True,
+            "prepare_threshold": 0,
+            "row_factory": dict_row,
+        },
+    )
+
+
+def create_postgres_checkpointer(
+    pool: AsyncConnectionPool[AsyncConnection[DictRow]],
+) -> AsyncPostgresSaver:
+    """Create an ``AsyncPostgresSaver`` bound to an ``AsyncConnectionPool``.
+
+    Must be called inside a running asyncio event loop because
+    ``AsyncPostgresSaver.__init__`` captures ``asyncio.get_running_loop()``.
+    """
+    return AsyncPostgresSaver(conn=pool, serde=create_checkpoint_serde())
 
 
 def should_continue_drafting(state: ConspectState) -> Literal["drafting", "compiler"]:

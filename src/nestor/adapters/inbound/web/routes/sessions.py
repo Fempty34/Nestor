@@ -131,6 +131,7 @@ async def list_sessions(
     summary="Upload lecture video and dispatch processing pipeline",
 )
 async def create_session(
+    request: Request,
     orchestrator: Annotated[PipelineOrchestrator, Depends(get_orchestrator)],
     upload_dir: Annotated[Path, Depends(get_upload_dir)],
     file: Annotated[UploadFile, File(...)],
@@ -145,11 +146,16 @@ async def create_session(
         session_id=session_id,
     )
     resolved_course_id = course_id.strip() or "math-analysis"
+    course_repo = getattr(request.app.state, "course_repository", None)
+    course_record = await course_repo.get_course(resolved_course_id) if course_repo else None
+    course_title = (
+        course_record.name if course_record is not None else resolve_course_name(resolved_course_id)
+    )
     metadata = CourseMetadata(
         course_id=resolved_course_id,
-        course_title=resolve_course_name(resolved_course_id),
+        course_title=course_title,
         lecture_title=_derive_lecture_title(safe_name, title),
-        language="en",
+        language=course_record.language if course_record is not None else "en",
     )
     session = await orchestrator.dispatch(
         dest_path,

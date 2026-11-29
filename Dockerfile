@@ -84,6 +84,8 @@ RUN groupadd --system --gid 10001 nestor \
 WORKDIR /app
 
 COPY --from=builder --chown=nestor:nestor /app/.venv /app/.venv
+COPY --chown=nestor:nestor alembic.ini ./
+COPY --chown=nestor:nestor migrations ./migrations
 
 RUN mkdir -p /data/uploads /data/tectonic-cache \
     && chown -R nestor:nestor /data /app

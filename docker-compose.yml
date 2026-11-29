@@ -1,4 +1,24 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-nestor}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nestor}
+      POSTGRES_DB: ${POSTGRES_DB:-nestor}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - nestor_postgres_data:/var/lib/postgresql/data
+    networks:
+      - nestor_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nestor} -d ${POSTGRES_DB:-nestor}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
   backend:
     build:
       context: .
@@ -16,6 +36,8 @@ services:
       NESTOR_WEB_USE_REAL_TECTONIC: ${NESTOR_WEB_USE_REAL_TECTONIC:-true}
       NESTOR_WEB_UPLOAD_DIR: /data/uploads
       NESTOR_WEB_CORS_ALLOW_ORIGINS: '${NESTOR_WEB_CORS_ALLOW_ORIGINS:-["http://localhost:3000","http://127.0.0.1:3000"]}'
+      NESTOR_WEB_DATABASE_URL: ${NESTOR_WEB_DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-nestor}:${POSTGRES_PASSWORD:-nestor}@postgres:5432/${POSTGRES_DB:-nestor}}
+      NESTOR_WEB_AUTO_RUN_MIGRATIONS: ${NESTOR_WEB_AUTO_RUN_MIGRATIONS:-true}
       XDG_CACHE_HOME: /data/tectonic-cache
       TECTONIC_PATH: tectonic
       TECTONIC_TIMEOUT: ${TECTONIC_TIMEOUT:-60}
@@ -26,6 +48,9 @@ services:
     volumes:
       - nestor_uploads:/data/uploads
       - tectonic_cache:/data/tectonic-cache
+    depends_on:
+      postgres:
+        condition: service_healthy
     networks:
       - nestor_net
     healthcheck:
@@ -71,6 +96,8 @@ services:
       start_period: 15s
 
 volumes:
+  nestor_postgres_data:
+    driver: local
   nestor_uploads:
     driver: local
   tectonic_cache:

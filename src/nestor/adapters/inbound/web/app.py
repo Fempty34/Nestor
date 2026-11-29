@@ -1,5 +1,6 @@
 """FastAPI application factory for the optional web inbound adapter."""
 
+import asyncio
 import logging
 import tempfile
 from collections.abc import AsyncIterator
@@ -7,6 +8,10 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import APIRouter, FastAPI
+from psycopg import AsyncConnection
+from psycopg.rows import DictRow
+from psycopg_pool import AsyncConnectionPool
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from nestor.adapters.inbound.web.broadcaster import EventBroadcaster
 from nestor.adapters.inbound.web.logging import configure_logging
@@ -19,6 +24,19 @@ from nestor.adapters.inbound.web.routes import (
 )
 from nestor.adapters.inbound.web.runtime import build_orchestrator_for_settings
 from nestor.adapters.inbound.web.settings import WebServerSettings, get_settings
+from nestor.adapters.outbound.storage.course_repository import (
+    CourseRepository,
+    InMemoryCourseRepository,
+    PostgresCourseRepository,
+)
+from nestor.adapters.outbound.storage.database import (
+    create_async_db_engine,
+    create_session_factory,
+)
+from nestor.adapters.outbound.storage.migrations import run_migrations
+from nestor.adapters.outbound.storage.session_store import PostgresSessionManager
+from nestor.core.config.database import DatabaseConfig
+from nestor.pipeline.conspect.graph import create_postgres_checkpointer, create_psycopg_pool
 from nestor.pipeline.orchestrator import PipelineOrchestrator
 
 logger = logging.getLogger(__name__)
@@ -26,21 +44,44 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Emit structured startup/shutdown logs and drain owned orchestration tasks."""
+    """Initialize PostgreSQL pools/schemas, emit lifecycle logs, and drain resources."""
     settings: WebServerSettings = app.state.settings
     logger.info(
-        "Starting %s v%s (env=%s, mode=%s, log_format=%s)",
+        "Starting %s v%s (env=%s, mode=%s, log_format=%s, persistence=%s)",
         settings.app_name,
         settings.app_version,
         settings.environment.value,
         settings.pipeline_mode.value,
         settings.log_format.value,
+        "postgresql" if settings.database_url else "in-memory",
     )
+
+    pg_pool: AsyncConnectionPool[AsyncConnection[DictRow]] | None = getattr(
+        app.state, "pg_checkpointer_pool", None
+    )
+    db_engine: AsyncEngine | None = getattr(app.state, "db_engine", None)
+    course_repo: CourseRepository = app.state.course_repository
+
+    if settings.database_url and settings.auto_run_migrations:
+        await asyncio.to_thread(run_migrations, settings.database_url)
+    if pg_pool is not None:
+        await pg_pool.open()
+        pg_checkpointer = create_postgres_checkpointer(pg_pool)
+        await pg_checkpointer.setup()
+        app.state.pg_checkpointer = pg_checkpointer
+        app.state.orchestrator.attach_checkpointer(pg_checkpointer)
+    if isinstance(course_repo, PostgresCourseRepository):
+        await course_repo.seed_defaults()
+
     try:
         yield
     finally:
         if getattr(app.state, "owns_orchestrator", False):
             await app.state.orchestrator.shutdown()
+        if pg_pool is not None:
+            await pg_pool.close()
+        if db_engine is not None:
+            await db_engine.dispose()
         temp_upload_dir: tempfile.TemporaryDirectory[str] | None = getattr(
             app.state, "temp_upload_dir", None
         )
@@ -54,6 +95,7 @@ def create_app(
     *,
     orchestrator: PipelineOrchestrator | None = None,
     broadcaster: EventBroadcaster | None = None,
+    course_repository: CourseRepository | None = None,
 ) -> FastAPI:
     """Create and configure a FastAPI application instance.
 
@@ -68,10 +110,36 @@ def create_app(
         max_queue_size=resolved_settings.ws_max_queue_size,
         history_limit=resolved_settings.ws_history_limit,
     )
+
+    db_engine: AsyncEngine | None = None
+    pg_checkpointer_pool: AsyncConnectionPool[AsyncConnection[DictRow]] | None = None
+    pg_session_manager: PostgresSessionManager | None = None
+    resolved_course_repo: CourseRepository = course_repository or InMemoryCourseRepository()
+
     owns_orchestrator = orchestrator is None
+    if owns_orchestrator and resolved_settings.database_url:
+        db_config = DatabaseConfig(
+            url=resolved_settings.database_url,
+            pool_size=resolved_settings.db_pool_size,
+            max_overflow=resolved_settings.db_max_overflow,
+            pool_timeout=resolved_settings.db_pool_timeout,
+            echo=resolved_settings.db_echo,
+        )
+        db_engine = create_async_db_engine(db_config)
+        session_factory = create_session_factory(db_engine)
+        pg_session_manager = PostgresSessionManager(session_factory)
+        if course_repository is None:
+            resolved_course_repo = PostgresCourseRepository(session_factory)
+        pg_checkpointer_pool = create_psycopg_pool(
+            db_config.psycopg_url,
+            min_size=1,
+            max_size=max(2, resolved_settings.db_pool_size),
+        )
+
     resolved_orchestrator = orchestrator or build_orchestrator_for_settings(
         resolved_settings,
         resolved_broadcaster,
+        session_manager=pg_session_manager,
     )
     if orchestrator is not None:
         resolved_orchestrator.add_observer(resolved_broadcaster)
@@ -94,6 +162,10 @@ def create_app(
     app.state.broadcaster = resolved_broadcaster
     app.state.orchestrator = resolved_orchestrator
     app.state.owns_orchestrator = owns_orchestrator
+    app.state.course_repository = resolved_course_repo
+    app.state.db_engine = db_engine
+    app.state.pg_checkpointer = None
+    app.state.pg_checkpointer_pool = pg_checkpointer_pool
     app.state.upload_dir = upload_dir
     app.state.temp_upload_dir = temp_upload_dir
 
