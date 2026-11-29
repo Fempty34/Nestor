@@ -5,10 +5,15 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, status
 from starlette.requests import HTTPConnection
 
+from nestor.adapters.inbound.web.auth import require_admin_access
 from nestor.adapters.inbound.web.schemas import AdminStatsResponse
 from nestor.adapters.outbound.storage.analytics import AnalyticsRepository
 
-router = APIRouter(prefix="/admin/stats", tags=["admin"])
+router = APIRouter(
+    prefix="/admin/stats",
+    tags=["admin"],
+    dependencies=[Depends(require_admin_access)],
+)
 
 
 def get_analytics_repository(connection: HTTPConnection) -> AnalyticsRepository:
