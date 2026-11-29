@@ -103,6 +103,7 @@ class GeminiMultimodalBatchExtractor:
         self.max_delay = self.config.max_delay
         self.poll_interval = self.config.poll_interval
         self.poll_timeout = self.config.poll_timeout
+        self.upload_concurrency = self.config.upload_concurrency
 
     async def extract_batch(
         self,
@@ -174,59 +175,61 @@ class GeminiMultimodalBatchExtractor:
         frame_paths: Sequence[Path],
         uploaded_files: list[types.File],
     ) -> None:
-        """Upload audio and image files to Gemini Files API, tracking each uploaded file immediately."""
+        """Upload audio and image files to Gemini Files API with bounded concurrency."""
+        upload_specs: list[tuple[Path, str]] = []
+
+        if audio_path is not None:
+            if not audio_path.is_file():
+                msg = f"Audio asset file not found at '{audio_path}'"
+                raise FileNotFoundError(msg)
+
+            audio_mime = "audio/wav"
+            if audio_path.suffix.lower() == ".mp3":
+                audio_mime = "audio/mp3"
+            elif audio_path.suffix.lower() == ".m4a":
+                audio_mime = "audio/m4a"
+            upload_specs.append((audio_path, audio_mime))
+
+        for frame_path in frame_paths:
+            if not frame_path.is_file():
+                msg = f"Visual frame asset not found at '{frame_path}'"
+                raise FileNotFoundError(msg)
+
+            image_mime = "image/png" if frame_path.suffix.lower() == ".png" else "image/jpeg"
+            upload_specs.append((frame_path, image_mime))
+
+        semaphore = asyncio.Semaphore(self.upload_concurrency)
+
+        async def _upload_one(asset_path: Path, mime_type: str) -> types.File:
+            async with semaphore:
+                uploaded = await self._client.aio.files.upload(
+                    file=asset_path,
+                    config=types.UploadFileConfig(
+                        display_name=asset_path.name,
+                        mime_type=mime_type,
+                    ),
+                )
+                # Track immediately so finally-block cleanup deletes partial uploads on failure.
+                uploaded_files.append(uploaded)
+                return uploaded
+
         try:
-            if audio_path is not None:
-                if not audio_path.is_file():
-                    msg = f"Audio asset file not found at '{audio_path}'"
-                    raise FileNotFoundError(msg)
-
-                audio_mime = "audio/wav"
-                if audio_path.suffix.lower() == ".mp3":
-                    audio_mime = "audio/mp3"
-                elif audio_path.suffix.lower() == ".m4a":
-                    audio_mime = "audio/m4a"
-
-                audio_file = await self._client.aio.files.upload(
-                    file=audio_path,
-                    config=types.UploadFileConfig(
-                        display_name=audio_path.name,
-                        mime_type=audio_mime,
-                    ),
-                )
-                uploaded_files.append(audio_file)
-
-            for frame_path in frame_paths:
-                if not frame_path.is_file():
-                    msg = f"Visual frame asset not found at '{frame_path}'"
-                    raise FileNotFoundError(msg)
-
-                image_mime = "image/jpeg"
-                if frame_path.suffix.lower() == ".png":
-                    image_mime = "image/png"
-
-                frame_file = await self._client.aio.files.upload(
-                    file=frame_path,
-                    config=types.UploadFileConfig(
-                        display_name=frame_path.name,
-                        mime_type=image_mime,
-                    ),
-                )
-                uploaded_files.append(frame_file)
-
-        except FileNotFoundError:
-            raise
+            ordered = await asyncio.gather(
+                *(_upload_one(path, mime) for path, mime in upload_specs)
+            )
+            uploaded_files.clear()
+            uploaded_files.extend(ordered)
         except Exception as err:
             msg = f"Failed to upload multimodal asset to Gemini Files API: {err}"
             raise MultimodalUploadError(msg) from err
 
     async def _wait_for_files(self, files: list[types.File]) -> list[types.File]:
-        """Poll file processing states until all uploaded files are ACTIVE."""
-        active_files: list[types.File] = []
+        """Poll file processing states concurrently until all uploaded files are ACTIVE."""
         loop = asyncio.get_running_loop()
         start_time = loop.time()
+        semaphore = asyncio.Semaphore(self.upload_concurrency)
 
-        for file in files:
+        async def _wait_one(file: types.File) -> types.File:
             current_file = file
             file_name = current_file.name or ""
 
@@ -246,7 +249,8 @@ class GeminiMultimodalBatchExtractor:
 
                 await asyncio.sleep(self.poll_interval)
                 try:
-                    current_file = await self._client.aio.files.get(name=file_name)
+                    async with semaphore:
+                        current_file = await self._client.aio.files.get(name=file_name)
                 except Exception as err:
                     msg = f"Failed to poll status for file '{file_name}': {err}"
                     raise MultimodalUploadError(msg) from err
@@ -264,18 +268,21 @@ class GeminiMultimodalBatchExtractor:
                 msg = f"File '{file_name}' ended in unexpected state: {current_file.state}"
                 raise MultimodalFileFailedError(msg)
 
-            active_files.append(current_file)
+            return current_file
 
-        return active_files
+        return list(await asyncio.gather(*(_wait_one(file) for file in files)))
 
     async def _cleanup_files(self, files: list[types.File]) -> None:
         """Automatically delete uploaded files from Gemini servers post-extraction."""
-        for file in files:
+        semaphore = asyncio.Semaphore(self.upload_concurrency)
+
+        async def _delete_one(file: types.File) -> None:
             file_name = getattr(file, "name", None)
             if not file_name:
-                continue
+                return
             try:
-                await self._client.aio.files.delete(name=file_name)
+                async with semaphore:
+                    await self._client.aio.files.delete(name=file_name)
                 logger.debug("Successfully deleted remote Gemini file: %s", file_name)
             except Exception as err:
                 logger.warning(
@@ -283,6 +290,8 @@ class GeminiMultimodalBatchExtractor:
                     file_name,
                     err,
                 )
+
+        await asyncio.gather(*(_delete_one(file) for file in files))
 
     async def _generate_with_retry(
         self,

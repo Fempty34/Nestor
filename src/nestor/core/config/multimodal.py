@@ -30,6 +30,12 @@ class GeminiPreprocessConfig(BaseLlmConfig):
         gt=0.0,
         description="Maximum wait time in seconds for file processing.",
     )
+    upload_concurrency: int = Field(
+        default=16,
+        ge=1,
+        le=64,
+        description="Maximum concurrent Files API upload, poll, and delete requests per batch.",
+    )
 
     @property
     def raw_api_key(self) -> str | None:

@@ -8,6 +8,7 @@ Verifies:
 5. Output parsing, schema validation, and conversion to strictly validated Pydantic DTC chunks.
 """
 
+import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -233,6 +234,50 @@ class TestFilesApiUploadAndPolling:
 
         with pytest.raises(MultimodalProcessingTimeoutError, match="processing timed out"):
             await extractor._wait_for_files([file_processing])
+
+    @pytest.mark.asyncio
+    async def test_upload_assets_respects_concurrency_and_tracks_partial_uploads(
+        self,
+        mock_genai_client: MagicMock,
+        tmp_path: Path,
+    ) -> None:
+        """Verify concurrent uploads respect upload_concurrency and track partial uploads on failure."""
+        frames = [tmp_path / f"f{i}.jpg" for i in range(5)]
+        for frame in frames:
+            frame.write_bytes(b"img")
+
+        active = 0
+        max_active = 0
+
+        async def _upload(*, file: Path, config: types.UploadFileConfig) -> types.File:
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            await asyncio.sleep(0.01)
+            active -= 1
+            if file.name == "f3.jpg":
+                raise RuntimeError("boom")
+            return types.File(
+                name=f"files/{file.stem}",
+                uri=f"https://generativelanguage.googleapis.com/v1beta/files/{file.stem}",
+                mime_type=config.mime_type,
+                state=types.FileState.ACTIVE,
+            )
+
+        mock_genai_client.aio.files.upload = AsyncMock(side_effect=_upload)
+        config = GeminiPreprocessConfig(api_key=SecretStr("key"), upload_concurrency=2)
+        extractor = GeminiMultimodalBatchExtractor(config=config, client=mock_genai_client)
+
+        uploaded: list[types.File] = []
+        with pytest.raises(MultimodalUploadError, match="boom"):
+            await extractor._upload_assets(
+                audio_path=None,
+                frame_paths=frames,
+                uploaded_files=uploaded,
+            )
+
+        assert max_active <= 2
+        assert len(uploaded) >= 1
 
 
 class TestStructuredPromptAndInstructions:

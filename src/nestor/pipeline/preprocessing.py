@@ -239,9 +239,10 @@ class LecturePreprocessor:
                     [f.path for f in video_batch.frames] if video_batch is not None else []
                 )
 
-                logger.debug(
-                    "Dispatching multimodal batch #%d (%s, %d frames, audio=%s)",
-                    batch_idx,
+                logger.info(
+                    "Extracting multimodal batch %d/%d (%s, %d frames, audio=%s)",
+                    batch_idx + 1,
+                    num_windows,
                     time_range.formatted_range,
                     len(frame_files),
                     audio_file is not None,
@@ -254,6 +255,13 @@ class LecturePreprocessor:
                     start_index=current_block_index,
                     batch_index=batch_idx,
                     model=multimodal_model,
+                )
+
+                logger.info(
+                    "Completed multimodal batch %d/%d (%d blocks extracted)",
+                    batch_idx + 1,
+                    num_windows,
+                    len(batch_blocks),
                 )
 
                 for b_offset, block in enumerate(batch_blocks):
