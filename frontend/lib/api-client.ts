@@ -21,6 +21,16 @@ import type {
   StreamEventDto,
   UploadLecturePayload,
 } from '@/types/lecture'
+import type {
+  AdminConfigResponse,
+  AdminLogEntry,
+  AdminLogStreamEvent,
+  AdminLogsQuery,
+  AdminLogsResponse,
+  AdminStatsResponse,
+  RuntimeConfig,
+  RuntimeConfigUpdate,
+} from '@/types/admin'
 
 export const API_BASE_URL = (process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000/api/v1').replace(/\/+$/, '')
 export const USE_MOCK_DATA = process.env.NEXT_PUBLIC_USE_MOCKS === 'true'
@@ -1591,4 +1601,468 @@ export function subscribeToSessionEvents(
       socket.close(1000, 'Client unsubscribed')
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Admin API client methods (Statistics, Live Logs, Runtime Config)
+// ---------------------------------------------------------------------------
+
+export class AdminApiError extends Error {
+  readonly status: number
+
+  constructor(message: string, status: number) {
+    super(message)
+    this.name = 'AdminApiError'
+    this.status = status
+  }
+}
+
+function resolveAdminHeaders(adminToken?: string, includeJsonContentType = false): HeadersInit {
+  const headers: Record<string, string> = {}
+  if (includeJsonContentType) {
+    headers['Content-Type'] = 'application/json'
+  }
+  const token =
+    adminToken?.trim() ||
+    (typeof window !== 'undefined' ? window.localStorage.getItem('nestor_admin_token')?.trim() : undefined) ||
+    process.env.NEXT_PUBLIC_ADMIN_TOKEN?.trim()
+  if (token) {
+    headers['X-Admin-Token'] = token
+  }
+  return headers
+}
+
+let mockRuntimeConfig: RuntimeConfig = {
+  pipeline_mode: 'demo',
+  log_level: 'INFO',
+  hitl_pause_after_preprocessing: false,
+  hitl_pause_on_low_confidence: true,
+  hitl_pause_before_compile_on_ambiguous_math: true,
+  hitl_confidence_threshold: 0.75,
+  hitl_pause_on_unresolved_critique: true,
+  hitl_pause_before_completion: false,
+  llm_drafting_model: 'google/gemini-2.5-pro',
+  llm_drafting_temperature: 0.2,
+  llm_critic_model: 'google/gemini-2.5-flash',
+  llm_critic_temperature: 0.0,
+  llm_patcher_model: 'google/gemini-2.5-flash',
+  llm_patcher_temperature: 0.0,
+  multimodal_model: 'gemini-2.5-flash',
+  fps: 0.5,
+  segment_duration: 300,
+}
+
+let mockRuntimeOverrides: Record<string, unknown> = {
+  pipeline_mode: 'demo',
+  hitl_pause_on_low_confidence: true,
+}
+
+const MOCK_SECRETS = {
+  admin_token: 'nest***7f9a',
+  database_url: 'postgresql+asyncpg://nestor:***@localhost:5432/nestor',
+  gemini_api_key: 'AIza***k9Q2',
+  openrouter_api_key: 'sk-o***41bc',
+  langfuse_public_key: 'pk-l***8821',
+  langfuse_secret_key: 'sk-l***09fa',
+}
+
+let mockAdminLogs: AdminLogEntry[] = [
+  {
+    timestamp: new Date(Date.now() - 180_000).toISOString(),
+    level: 'INFO',
+    logger: 'nestor.web.server',
+    request_id: 'req-8a1f2c',
+    message: 'FastAPI server initialized with RuntimeConfigStore and RingBufferLogHandler',
+    exception: null,
+  },
+  {
+    timestamp: new Date(Date.now() - 140_000).toISOString(),
+    level: 'INFO',
+    logger: 'nestor.pipeline.preprocess',
+    request_id: 'req-4b9d10',
+    message: 'Extracted 148 keyframes at 0.5 fps and normalized 16kHz mono audio track',
+    exception: null,
+  },
+  {
+    timestamp: new Date(Date.now() - 95_000).toISOString(),
+    level: 'DEBUG',
+    logger: 'nestor.agents.drafting',
+    request_id: 'req-4b9d10',
+    message: 'Drafting node produced 214 lines of LaTeX across 6 DTC blocks',
+    exception: null,
+  },
+  {
+    timestamp: new Date(Date.now() - 62_000).toISOString(),
+    level: 'WARNING',
+    logger: 'nestor.agents.critic',
+    request_id: 'req-4b9d10',
+    message: 'Low confidence math transcription detected in block #3 (confidence=0.62 < 0.75)',
+    exception: null,
+  },
+  {
+    timestamp: new Date(Date.now() - 28_000).toISOString(),
+    level: 'ERROR',
+    logger: 'nestor.adapters.latex',
+    request_id: 'req-9e7c31',
+    message: 'pdflatex compilation failed with exit code 1: Undefined control sequence \\mathbbm',
+    exception: 'LatexCompileError: ! Undefined control sequence. l.42 \\mathbbm{R}',
+  },
+  {
+    timestamp: new Date(Date.now() - 10_000).toISOString(),
+    level: 'INFO',
+    logger: 'nestor.audit',
+    request_id: 'req-2c5a08',
+    message: 'Admin inspected runtime configuration snapshot',
+    exception: null,
+  },
+]
+
+function computeMockAdminStats(): AdminStatsResponse {
+  const total = mockJobs.length
+  const completed = mockJobs.filter((j) => j.status === 'completed').length
+  const failed = mockJobs.filter((j) => j.status === 'failed').length
+  const paused = mockJobs.filter((j) => j.status === 'hitl_pause').length
+  const pending = mockJobs.filter((j) => j.status === 'pending').length
+  const active = total - completed - failed - paused - pending
+
+  const byCourse = new Map<
+    string,
+    {
+      course_id: string | null
+      course_name: string
+      total_sessions: number
+      completed_sessions: number
+      failed_sessions: number
+      paused_sessions: number
+    }
+  >()
+
+  for (const job of mockJobs) {
+    const courseName =
+      DEFAULT_COURSES.find((c) => c.id === job.courseId)?.name ?? job.courseId ?? 'Unassigned'
+    const key = job.courseId || 'unassigned'
+    const entry = byCourse.get(key) ?? {
+      course_id: job.courseId || null,
+      course_name: courseName,
+      total_sessions: 0,
+      completed_sessions: 0,
+      failed_sessions: 0,
+      paused_sessions: 0,
+    }
+    entry.total_sessions += 1
+    if (job.status === 'completed') entry.completed_sessions += 1
+    else if (job.status === 'failed') entry.failed_sessions += 1
+    else if (job.status === 'hitl_pause') entry.paused_sessions += 1
+    byCourse.set(key, entry)
+  }
+
+  return {
+    total_sessions: total,
+    completed_sessions: completed,
+    failed_sessions: failed,
+    paused_sessions: paused,
+    pending_sessions: pending,
+    active_sessions: Math.max(0, active),
+    success_rate: total > 0 ? completed / total : 0,
+    stage_durations: {
+      preprocessing_seconds: 18.4,
+      conspect_seconds: 26.7,
+      compile_seconds: 4.2,
+    },
+    error_breakdown: [
+      { category: 'undefined_control_sequence', count: Math.max(1, failed) },
+      { category: 'low_confidence_math', count: paused },
+    ],
+    course_distribution: Array.from(byCourse.values()),
+  }
+}
+
+export async function getAdminStats(adminToken?: string): Promise<AdminStatsResponse> {
+  if (USE_MOCK_DATA) {
+    await delay(180)
+    return computeMockAdminStats()
+  }
+
+  const response = await fetch(`${API_BASE_URL}/admin/stats`, {
+    headers: resolveAdminHeaders(adminToken),
+  })
+  if (!response.ok) {
+    throw new AdminApiError(
+      await parseErrorDetail(response, 'Unable to load admin statistics'),
+      response.status,
+    )
+  }
+  return (await response.json()) as AdminStatsResponse
+}
+
+export async function getAdminLogs(
+  query: AdminLogsQuery = {},
+  adminToken?: string,
+): Promise<AdminLogsResponse> {
+  if (USE_MOCK_DATA) {
+    await delay(150)
+    const {
+      level,
+      logger,
+      request_id,
+      search,
+      limit = 100,
+      offset = 0,
+      order = 'desc',
+    } = query
+
+    const filtered = mockAdminLogs.filter((entry) => {
+      if (level && entry.level.toUpperCase() !== level.trim().toUpperCase()) return false
+      if (logger && !entry.logger.toLowerCase().includes(logger.trim().toLowerCase())) return false
+      if (request_id && entry.request_id !== request_id.trim()) return false
+      if (search) {
+        const needle = search.trim().toLowerCase()
+        const inMessage = entry.message.toLowerCase().includes(needle)
+        const inException = entry.exception?.toLowerCase().includes(needle) ?? false
+        if (!inMessage && !inException) return false
+      }
+      return true
+    })
+
+    const ordered = order === 'desc' ? [...filtered].reverse() : filtered
+    const items = ordered.slice(offset, offset + limit)
+    return {
+      items,
+      total: filtered.length,
+      limit,
+      offset,
+      has_more: offset + items.length < filtered.length,
+      buffer_capacity: 1000,
+    }
+  }
+
+  const params = new URLSearchParams()
+  if (query.level) params.set('level', query.level)
+  if (query.logger) params.set('logger', query.logger)
+  if (query.request_id) params.set('request_id', query.request_id)
+  if (query.search) params.set('search', query.search)
+  if (query.limit !== undefined) params.set('limit', String(query.limit))
+  if (query.offset !== undefined) params.set('offset', String(query.offset))
+  if (query.order) params.set('order', query.order)
+
+  const qs = params.toString()
+  const url = `${API_BASE_URL}/admin/logs${qs ? `?${qs}` : ''}`
+  const response = await fetch(url, {
+    headers: resolveAdminHeaders(adminToken),
+  })
+  if (!response.ok) {
+    throw new AdminApiError(
+      await parseErrorDetail(response, 'Unable to load admin logs'),
+      response.status,
+    )
+  }
+  return (await response.json()) as AdminLogsResponse
+}
+
+export interface AdminLogStreamHandlers {
+  onOpen?: () => void
+  onLog: (entry: AdminLogEntry) => void
+  onError?: (message: string) => void
+  onClose?: (clean: boolean, code?: number, reason?: string) => void
+}
+
+export function getAdminLogsWebSocketUrl(
+  query: Omit<AdminLogsQuery, 'limit' | 'offset' | 'order'> & { tail?: number } = {},
+): string {
+  const configuredWsBase = process.env.NEXT_PUBLIC_WS_URL?.replace(/\/+$/, '')
+  let wsBase: string
+  if (configuredWsBase) {
+    wsBase = configuredWsBase
+  } else {
+    try {
+      const parsed = new URL(API_BASE_URL)
+      const protocol = parsed.protocol === 'https:' ? 'wss:' : 'ws:'
+      wsBase = `${protocol}//${parsed.host}`
+    } catch {
+      const protocol = typeof window !== 'undefined' && window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+      const host = typeof window !== 'undefined' ? window.location.host : 'localhost:8000'
+      wsBase = `${protocol}//${host}`
+    }
+  }
+
+  let apiPathPrefix = '/api/v1'
+  try {
+    const parsed = new URL(API_BASE_URL)
+    apiPathPrefix = parsed.pathname.replace(/\/+$/, '') || '/api/v1'
+  } catch {
+    apiPathPrefix = '/api/v1'
+  }
+
+  const params = new URLSearchParams()
+  if (query.level) params.set('level', query.level)
+  if (query.logger) params.set('logger', query.logger)
+  if (query.request_id) params.set('request_id', query.request_id)
+  if (query.search) params.set('search', query.search)
+  if (query.tail !== undefined) params.set('tail', String(query.tail))
+
+  const qs = params.toString()
+  return `${wsBase}${apiPathPrefix}/admin/logs/ws${qs ? `?${qs}` : ''}`
+}
+
+export function subscribeToAdminLogs(
+  query: Omit<AdminLogsQuery, 'limit' | 'offset' | 'order'> & { tail?: number },
+  handlers: AdminLogStreamHandlers,
+): () => void {
+  if (USE_MOCK_DATA) {
+    let closed = false
+    let tick = 0
+    const openTimer = window.setTimeout(() => {
+      if (!closed) handlers.onOpen?.()
+    }, 50)
+
+    const mockMessages: Array<{ level: string; logger: string; message: string }> = [
+      { level: 'INFO', logger: 'nestor.pipeline.worker', message: 'Heartbeat ok; active worker slots=2/4' },
+      { level: 'DEBUG', logger: 'nestor.agents.drafting', message: 'Streaming LaTeX section \\subsection{Eigenvalues}' },
+      { level: 'INFO', logger: 'nestor.adapters.latex', message: 'pdflatex pass 2/2 completed in 1.42s' },
+      { level: 'WARNING', logger: 'nestor.agents.critic', message: 'Minor notation inconsistency flagged for review' },
+    ]
+
+    const timer = window.setInterval(() => {
+      if (closed) return
+      const sample = mockMessages[tick % mockMessages.length]
+      tick += 1
+      const entry: AdminLogEntry = {
+        timestamp: new Date().toISOString(),
+        level: sample.level,
+        logger: sample.logger,
+        request_id: `req-${(100000 + tick * 7919).toString(16).slice(0, 6)}`,
+        message: sample.message,
+        exception: null,
+      }
+      mockAdminLogs = [...mockAdminLogs.slice(-199), entry]
+      if (query.level && entry.level.toUpperCase() !== query.level.toUpperCase()) return
+      if (query.request_id && entry.request_id !== query.request_id) return
+      if (query.search && !entry.message.toLowerCase().includes(query.search.toLowerCase())) return
+      handlers.onLog(entry)
+    }, 3500)
+
+    return () => {
+      closed = true
+      window.clearTimeout(openTimer)
+      window.clearInterval(timer)
+    }
+  }
+
+  let closedByClient = false
+  const socket = new WebSocket(getAdminLogsWebSocketUrl(query))
+  const keepalive = window.setInterval(() => {
+    if (socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: 'ping' }))
+    }
+  }, 25_000)
+
+  socket.onopen = () => {
+    if (!closedByClient) handlers.onOpen?.()
+  }
+
+  socket.onmessage = (messageEvent) => {
+    try {
+      const parsed = JSON.parse(String(messageEvent.data)) as
+        | AdminLogStreamEvent
+        | { type: 'error'; detail?: string }
+        | { type: 'pong' }
+      if (parsed.type === 'log') {
+        handlers.onLog({
+          timestamp: parsed.timestamp,
+          level: parsed.level,
+          logger: parsed.logger,
+          request_id: parsed.request_id,
+          message: parsed.message,
+          exception: parsed.exception,
+        })
+      } else if (parsed.type === 'error') {
+        handlers.onError?.(parsed.detail || 'Admin log stream error.')
+      }
+    } catch {
+      handlers.onError?.('Received malformed log stream payload.')
+    }
+  }
+
+  socket.onerror = () => {
+    if (!closedByClient) handlers.onError?.('WebSocket connection error on admin log stream.')
+  }
+
+  socket.onclose = (closeEvent) => {
+    window.clearInterval(keepalive)
+    if (!closedByClient) {
+      handlers.onClose?.(closeEvent.code === 1000, closeEvent.code, closeEvent.reason)
+    }
+  }
+
+  return () => {
+    closedByClient = true
+    window.clearInterval(keepalive)
+    if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+      socket.close(1000, 'Client unsubscribed')
+    }
+  }
+}
+
+export async function getAdminConfig(adminToken?: string): Promise<AdminConfigResponse> {
+  if (USE_MOCK_DATA) {
+    await delay(160)
+    return {
+      config: { ...mockRuntimeConfig },
+      overrides: { ...mockRuntimeOverrides },
+      whitelist: Object.keys(mockRuntimeConfig).sort(),
+      secrets: { ...MOCK_SECRETS },
+    }
+  }
+
+  const response = await fetch(`${API_BASE_URL}/admin/config`, {
+    headers: resolveAdminHeaders(adminToken),
+  })
+  if (!response.ok) {
+    throw new AdminApiError(
+      await parseErrorDetail(response, 'Unable to load runtime configuration'),
+      response.status,
+    )
+  }
+  return (await response.json()) as AdminConfigResponse
+}
+
+export async function updateAdminConfig(
+  patch: RuntimeConfigUpdate,
+  adminToken?: string,
+): Promise<AdminConfigResponse> {
+  if (USE_MOCK_DATA) {
+    await delay(220)
+    mockRuntimeConfig = { ...mockRuntimeConfig, ...patch }
+    mockRuntimeOverrides = { ...mockRuntimeOverrides, ...patch }
+    mockAdminLogs = [
+      ...mockAdminLogs.slice(-199),
+      {
+        timestamp: new Date().toISOString(),
+        level: 'INFO',
+        logger: 'nestor.audit',
+        request_id: 'req-mock-cfg',
+        message: `Admin config updated changed_keys=${JSON.stringify(Object.keys(patch).sort())}`,
+        exception: null,
+      },
+    ]
+    return {
+      config: { ...mockRuntimeConfig },
+      overrides: { ...mockRuntimeOverrides },
+      whitelist: Object.keys(mockRuntimeConfig).sort(),
+      secrets: { ...MOCK_SECRETS },
+    }
+  }
+
+  const response = await fetch(`${API_BASE_URL}/admin/config`, {
+    method: 'PATCH',
+    headers: resolveAdminHeaders(adminToken, true),
+    body: JSON.stringify(patch),
+  })
+  if (!response.ok) {
+    throw new AdminApiError(
+      await parseErrorDetail(response, 'Unable to update runtime configuration'),
+      response.status,
+    )
+  }
+  return (await response.json()) as AdminConfigResponse
 }
