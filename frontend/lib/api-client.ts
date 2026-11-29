@@ -352,11 +352,38 @@ function formatAgentStateEntry(event: AgentStateEventDto): Omit<AgentActivityEnt
   }
 }
 
+function isHistoricalReplayEvent(eventTimestamp: string, currentUpdatedAt: string): boolean {
+  const eventMs = Date.parse(eventTimestamp)
+  const currentMs = Date.parse(currentUpdatedAt)
+  return Number.isFinite(eventMs) && Number.isFinite(currentMs) && eventMs < currentMs
+}
+
 export function applyStreamEvent(lecture: LectureJob, event: StreamEventDto): LectureJob {
   if (event.type === 'pong') return lecture
 
   if (event.type === 'session_status') {
     const status = resolveLectureStatus(event.status, event.conspect_status ?? lecture.conspectStatus)
+    const entry = {
+      timestamp: event.timestamp,
+      kind: 'session_status' as const,
+      stage: status,
+      severity: (status === 'failed'
+        ? 'error'
+        : status === 'completed'
+          ? 'success'
+          : status === 'hitl_pause'
+            ? 'warning'
+            : 'info') as 'info' | 'success' | 'warning' | 'error',
+      message: event.reason || `Session entered ${status}`,
+      detail: event.hitl_reason || event.error_message || undefined,
+    }
+    if (isHistoricalReplayEvent(event.timestamp, lecture.updatedAt)) {
+      return {
+        ...lecture,
+        activityLog: appendActivityLog(lecture.activityLog, entry),
+      }
+    }
+
     const steps = buildPipelineSteps({
       status,
       conspectStatus: event.conspect_status ?? lecture.conspectStatus,
@@ -365,15 +392,10 @@ export function applyStreamEvent(lecture: LectureJob, event: StreamEventDto): Le
       previousSteps: lecture.steps,
     })
     const progress = computeLectureProgress(status, steps)
-    const severity =
-      status === 'failed'
-        ? 'error'
-        : status === 'completed'
-          ? 'success'
-          : status === 'hitl_pause'
-            ? 'warning'
-            : 'info'
 
+    const hasErrors = status === 'failed'
+    const shouldClearCompilerErrors =
+      status === 'completed' || status === 'preprocessing' || status === 'pending'
     return {
       ...lecture,
       status,
@@ -384,23 +406,27 @@ export function applyStreamEvent(lecture: LectureJob, event: StreamEventDto): Le
       hitlReason: event.hitl_reason ?? (status === 'hitl_pause' ? lecture.hitlReason : null),
       hasPdf: event.has_pdf,
       executionTrace: event.execution_trace,
+      compilerErrors: shouldClearCompilerErrors ? [] : lecture.compilerErrors,
       progress,
       steps,
       updatedAt: event.timestamp,
-      error: status === 'completed' ? undefined : event.error_message ?? lecture.error,
-      pdfUrl: buildPdfUrl(lecture.id, event.has_pdf, lecture.pdfUrl),
-      activityLog: appendActivityLog(lecture.activityLog, {
-        timestamp: event.timestamp,
-        kind: 'session_status',
-        stage: status,
-        severity,
-        message: event.reason || `Session entered ${status}`,
-        detail: event.hitl_reason || event.error_message || undefined,
-      }),
+      error: hasErrors
+        ? event.error_message ?? lecture.error
+        : event.error_message ?? undefined,
+      pdfUrl: buildPdfUrl(lecture.id, event.has_pdf, status === 'completed' ? lecture.pdfUrl : null),
+      activityLog: appendActivityLog(lecture.activityLog, entry),
     }
   }
 
   if (event.type === 'agent_state') {
+    const activityEntry = formatAgentStateEntry(event)
+    if (isHistoricalReplayEvent(event.timestamp, lecture.updatedAt)) {
+      return {
+        ...lecture,
+        activityLog: appendActivityLog(lecture.activityLog, activityEntry),
+      }
+    }
+
     const nodeStage = normalizeNodeToStepId(event.node)
     const status =
       TERMINAL_LECTURE_STATUSES.has(lecture.status) || lecture.status === 'hitl_pause'
@@ -428,7 +454,7 @@ export function applyStreamEvent(lecture: LectureJob, event: StreamEventDto): Le
       progress: computeLectureProgress(status, steps),
       updatedAt: event.timestamp,
       error: event.error_message ?? lecture.error,
-      activityLog: appendActivityLog(lecture.activityLog, formatAgentStateEntry(event)),
+      activityLog: appendActivityLog(lecture.activityLog, activityEntry),
     }
   }
 
@@ -439,7 +465,7 @@ export function applyStreamEvent(lecture: LectureJob, event: StreamEventDto): Le
       : event.log.trim() || undefined
     return {
       ...lecture,
-      compilerErrors: event.errors,
+      compilerErrors: event.success ? [] : event.errors,
       updatedAt: event.timestamp,
       activityLog: appendActivityLog(lecture.activityLog, {
         timestamp: event.timestamp,
@@ -1360,9 +1386,18 @@ export async function downloadLecturePdf(lectureId: string): Promise<void> {
     savePdf(createMockPdf(job.title), `${job.title}.pdf`)
     return
   }
-  const response = await fetch(`${API_BASE_URL}/sessions/${encodeURIComponent(lectureId)}/pdf`, {
-    cache: 'no-store',
-  })
+  let response: Response
+  try {
+    response = await fetch(`${API_BASE_URL}/sessions/${encodeURIComponent(lectureId)}/pdf`, {
+      cache: 'no-store',
+    })
+  } catch (err) {
+    throw new Error(
+      err instanceof Error && err.message
+        ? `Network error while downloading PDF: ${err.message}`
+        : 'Network error while downloading lecture PDF.',
+    )
+  }
   if (!response.ok) throw new Error(await parseErrorDetail(response, 'Unable to download lecture PDF'))
   savePdf(await response.blob(), `${lectureId}.pdf`)
 }
@@ -1467,9 +1502,10 @@ export async function retryLecture(lectureId: string): Promise<UploadLectureResp
 }
 
 export interface SessionStreamHandlers {
+  onOpen?: () => void
   onEvent: (event: StreamEventDto) => void
   onError?: (message: string) => void
-  onClose?: (clean: boolean) => void
+  onClose?: (clean: boolean, code?: number, reason?: string) => void
 }
 
 export function subscribeToSessionEvents(
@@ -1478,6 +1514,9 @@ export function subscribeToSessionEvents(
 ): () => void {
   if (USE_MOCK_DATA) {
     let closed = false
+    const openTimer = window.setTimeout(() => {
+      if (!closed) handlers.onOpen?.()
+    }, 0)
     const timer = window.setInterval(() => {
       if (closed) return
       const current = mockJobs.find((job) => job.id === sessionId)
@@ -1493,12 +1532,13 @@ export function subscribeToSessionEvents(
       mockJobs = mockJobs.map((item) => (item.id === sessionId ? updated : item))
       if (TERMINAL_LECTURE_STATUSES.has(updated.status)) {
         window.clearInterval(timer)
-        handlers.onClose?.(true)
+        handlers.onClose?.(true, 1000, 'Session terminated')
       }
     }, 1800)
 
     return () => {
       closed = true
+      window.clearTimeout(openTimer)
       window.clearInterval(timer)
     }
   }
@@ -1513,9 +1553,18 @@ export function subscribeToSessionEvents(
     }
   }, 25_000)
 
+  socket.onopen = () => {
+    if (!closedByClient) {
+      handlers.onOpen?.()
+    }
+  }
+
   socket.onmessage = (messageEvent) => {
     try {
       const parsed = JSON.parse(String(messageEvent.data)) as StreamEventDto
+      if (parsed.type === 'error') {
+        handlers.onError?.(parsed.detail || 'WebSocket stream reported an error.')
+      }
       handlers.onEvent(parsed)
     } catch {
       handlers.onError?.('Received malformed WebSocket event payload.')
@@ -1531,7 +1580,7 @@ export function subscribeToSessionEvents(
   socket.onclose = (closeEvent) => {
     window.clearInterval(keepalive)
     if (!closedByClient) {
-      handlers.onClose?.(closeEvent.code === 1000)
+      handlers.onClose?.(closeEvent.code === 1000, closeEvent.code, closeEvent.reason)
     }
   }
 

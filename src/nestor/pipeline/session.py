@@ -443,6 +443,71 @@ class SessionManager:
             self._sessions[session_id] = updated
             return updated
 
+    async def reset_for_retry(
+        self,
+        session_id: str,
+        *,
+        video_path: Path | str | None = _UNSET,
+        course_metadata: CourseMetadata | None = _UNSET,
+        reason: str | None = None,
+    ) -> TaskSession:
+        """Reset a ``FAILED`` session back to ``PENDING`` with a fresh checkpointer thread."""
+        async with self._lock:
+            current = self._sessions.get(session_id)
+            if current is None:
+                raise SessionNotFoundError(session_id)
+            if current.status != SessionStatus.FAILED:
+                raise InvalidStateTransitionError(
+                    session_id,
+                    current.status,
+                    SessionStatus.PENDING,
+                )
+
+            now = datetime.now(UTC)
+            resolved_video_path = (
+                Path(video_path)
+                if video_path is not _UNSET and video_path is not None
+                else (None if video_path is None else current.video_path)
+            )
+            resolved_metadata = (
+                course_metadata if course_metadata is not _UNSET else current.course_metadata
+            )
+            fresh_thread_id = f"{session_id}-retry-{uuid.uuid4().hex[:8]}"
+            updated = current.model_copy(
+                update={
+                    "thread_id": fresh_thread_id,
+                    "status": SessionStatus.PENDING,
+                    "video_path": resolved_video_path,
+                    "course_metadata": resolved_metadata,
+                    "updated_at": now,
+                    "started_at": None,
+                    "completed_at": None,
+                    "lecture": None if resolved_video_path is not None else current.lecture,
+                    "preprocessing_telemetry": None,
+                    "conspect_status": None,
+                    "draft_tex": None,
+                    "pdf_bytes": None,
+                    "critique": None,
+                    "compiler_errors": [],
+                    "execution_trace": [],
+                    "pending_nodes": [],
+                    "human_notes": None,
+                    "hitl_reason": None,
+                    "error_message": None,
+                    "state_history": [
+                        *current.state_history,
+                        SessionStateEvent(
+                            from_status=current.status,
+                            to_status=SessionStatus.PENDING,
+                            timestamp=now,
+                            reason=reason or "Session reset for retry",
+                        ),
+                    ],
+                }
+            )
+            self._sessions[session_id] = updated
+            return updated
+
     async def delete_session(self, session_id: str) -> None:
         """Remove a session record from the in-memory store."""
         async with self._lock:

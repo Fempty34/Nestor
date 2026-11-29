@@ -664,6 +664,81 @@ class PipelineOrchestrator:
             error_message="Cannot complete session without a compiled PDF artifact.",
         )
 
+    async def retry_session(
+        self,
+        session_id: str,
+        *,
+        video_path: Path | str | None = None,
+        hitl_policy: HitlPolicy | None = None,
+        max_draft_attempts: int = DEFAULT_MAX_DRAFT_ATTEMPTS,
+        max_patch_attempts: int = DEFAULT_MAX_PATCH_ATTEMPTS,
+        reason: str | None = None,
+    ) -> TaskSession:
+        """Reset a ``FAILED`` session and re-dispatch pipeline execution."""
+        self._validate_budgets(max_draft_attempts, max_patch_attempts)
+        self._ensure_not_running(session_id)
+
+        existing = await self.session_manager.get_session(session_id)
+        resolved_policy = hitl_policy or self._policies.get(session_id, self._default_hitl_policy)
+        self._validate_policy_for_graph(resolved_policy)
+
+        updated_course_metadata = existing.course_metadata
+        if video_path is not None and updated_course_metadata is not None:
+            resolved_name = Path(video_path).stem.replace("_", " ").replace("-", " ").strip()
+            if resolved_name:
+                updated_course_metadata = updated_course_metadata.model_copy(
+                    update={"lecture_title": resolved_name}
+                )
+
+        reset_session = await self.session_manager.reset_for_retry(
+            session_id,
+            video_path=Path(video_path) if video_path is not None else _UNSET,
+            course_metadata=updated_course_metadata
+            if updated_course_metadata is not existing.course_metadata
+            else _UNSET,
+            reason=reason
+            or (
+                "Replacing source video and restarting pipeline"
+                if video_path is not None
+                else "Retrying failed pipeline session"
+            ),
+        )
+
+        self._policies[session_id] = resolved_policy
+        await self._notify_session_transition(reset_session)
+
+        if reset_session.video_path is not None:
+            self._spawn_task(
+                session_id,
+                self._execute_full_pipeline(
+                    session_id=reset_session.session_id,
+                    thread_id=reset_session.thread_id,
+                    video_path=reset_session.video_path,
+                    course_metadata=reset_session.course_metadata,
+                    policy=resolved_policy,
+                    max_draft_attempts=max_draft_attempts,
+                    max_patch_attempts=max_patch_attempts,
+                ),
+            )
+            return reset_session
+
+        if reset_session.lecture is not None:
+            self._spawn_task(
+                session_id,
+                self._execute_conspect_only(
+                    session_id=reset_session.session_id,
+                    thread_id=reset_session.thread_id,
+                    lecture=reset_session.lecture,
+                    policy=resolved_policy,
+                    max_draft_attempts=max_draft_attempts,
+                    max_patch_attempts=max_patch_attempts,
+                ),
+            )
+            return reset_session
+
+        msg = f"Session '{session_id}' has neither a video_path nor LectureDTC to retry."
+        raise ValueError(msg)
+
     async def cancel_session(
         self,
         session_id: str,

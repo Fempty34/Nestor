@@ -151,4 +151,5 @@ class TestWebArchitectureIsolation:
         web_extras = [dep.lower() for dep in data["project"]["optional-dependencies"]["web"]]
         assert any(dep.startswith("fastapi") for dep in web_extras)
         assert any(dep.startswith("pydantic-settings") for dep in web_extras)
+        assert any(dep.startswith("python-multipart") for dep in web_extras)
         assert any(dep.startswith("uvicorn") for dep in web_extras)

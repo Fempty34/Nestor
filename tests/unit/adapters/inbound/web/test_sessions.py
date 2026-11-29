@@ -276,3 +276,121 @@ class TestSessionsHttpEndpoints:
                 json={"approved": True},
             )
             assert conflict_resp.status_code == 409
+
+
+class TestUploadPdfRetryAndCoursesEndpoints:
+    """Verifies /api/v1/courses, upload, PDF download, retry, and replace endpoints."""
+
+    def test_courses_upload_hitl_resume_and_pdf_download(self) -> None:
+        """Exercises upload -> HITL pause -> resume -> PDF download via /api/v1 routes."""
+        settings = WebServerSettings(
+            _env_file=None,  # type: ignore[call-arg]
+            environment=Environment.TEST,
+            pipeline_mode="demo",
+            demo_stage_delay_seconds=0.0,
+            use_real_tectonic=False,
+            hitl_pause_before_compile_on_ambiguous_math=True,
+            cors_allow_origins=["http://localhost:3000"],
+        )
+        app = create_app(settings=settings)
+
+        with TestClient(app) as client:
+            courses_resp = client.get("/api/v1/courses")
+            assert courses_resp.status_code == 200
+            courses = courses_resp.json()["courses"]
+            assert any(course["id"] == "math-analysis" for course in courses)
+
+            upload_resp = client.post(
+                "/api/v1/sessions",
+                data={"course_id": "math-analysis"},
+                files={"file": ("lecture-01.mp4", b"fake-video-bytes", "video/mp4")},
+            )
+            assert upload_resp.status_code == 201
+            created = upload_resp.json()
+            session_id = created["session_id"]
+            assert created["course_id"] == "math-analysis"
+            assert created["source_name"] == "lecture-01.mp4"
+
+            portal = client.portal
+            assert portal is not None
+            paused = portal.call(lambda: app.state.orchestrator.wait_for_session(session_id))
+            assert paused.status.value == "hitl_pause"
+
+            detail = client.get(f"/api/v1/sessions/{session_id}").json()
+            assert detail["status"] == "hitl_pause"
+            assert len(detail["ambiguous_sections"]) >= 1
+            assert detail["has_pdf"] is False
+
+            # Missing PDF before completion returns 404.
+            assert client.get(f"/api/v1/sessions/{session_id}/pdf").status_code == 404
+
+            # Resume from HITL checkpoint and download compiled PDF.
+            resume_resp = client.post(
+                f"/api/v1/sessions/{session_id}/overrides",
+                json={"approved": True, "resume": True, "recompile": True},
+            )
+            assert resume_resp.status_code == 200
+            completed = resume_resp.json()
+            assert completed["status"] == "completed"
+            assert completed["has_pdf"] is True
+
+            pdf_resp = client.get(f"/api/v1/sessions/{session_id}/pdf")
+            assert pdf_resp.status_code == 200
+            assert pdf_resp.headers["content-type"].startswith("application/pdf")
+            assert pdf_resp.content.startswith(b"%PDF-")
+
+    def test_upload_validation_and_retry_replace_after_compile_error(self) -> None:
+        """Rejects invalid uploads and verifies retry/replace flow after compilation failure."""
+        settings = WebServerSettings(
+            _env_file=None,  # type: ignore[call-arg]
+            environment=Environment.TEST,
+            pipeline_mode="demo",
+            demo_stage_delay_seconds=0.0,
+            use_real_tectonic=False,
+            cors_allow_origins=["http://localhost:3000"],
+        )
+        app = create_app(settings=settings)
+
+        with TestClient(app) as client:
+            bad_ext = client.post(
+                "/api/v1/sessions",
+                data={"course_id": "math-analysis"},
+                files={"file": ("notes.txt", b"not-a-video", "text/plain")},
+            )
+            assert bad_ext.status_code == 422
+
+            empty_file = client.post(
+                "/api/v1/sessions",
+                data={"course_id": "math-analysis"},
+                files={"file": ("empty.mp4", b"", "video/mp4")},
+            )
+            assert empty_file.status_code == 422
+
+            fail_upload = client.post(
+                "/api/v1/sessions",
+                data={"course_id": "linear-algebra"},
+                files={"file": ("compile-error.mp4", b"video-bytes", "video/mp4")},
+            )
+            assert fail_upload.status_code == 201
+            session_id = fail_upload.json()["session_id"]
+
+            portal = client.portal
+            assert portal is not None
+            failed = portal.call(lambda: app.state.orchestrator.wait_for_session(session_id))
+            assert failed.status.value == "failed"
+            assert len(failed.compiler_errors) >= 1
+
+            # Retry fails again with same compile-error video, then replace succeeds.
+            retry_resp = client.post(f"/api/v1/sessions/{session_id}/retry", json={})
+            assert retry_resp.status_code == 200
+            retried = portal.call(lambda: app.state.orchestrator.wait_for_session(session_id))
+            assert retried.status.value == "failed"
+
+            replace_resp = client.post(
+                f"/api/v1/sessions/{session_id}/replace",
+                files={"file": ("clean-lecture.mp4", b"clean-video", "video/mp4")},
+            )
+            assert replace_resp.status_code == 200
+            replaced = portal.call(lambda: app.state.orchestrator.wait_for_session(session_id))
+            assert replaced.status.value == "completed"
+            assert replaced.pdf_bytes is not None
