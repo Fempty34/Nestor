@@ -35,6 +35,10 @@ from nestor.adapters.outbound.storage.database import (
 )
 from nestor.adapters.outbound.storage.migrations import run_migrations
 from nestor.adapters.outbound.storage.session_store import PostgresSessionManager
+from nestor.adapters.outbound.telemetry.langfuse import (
+    initialize_langfuse,
+    shutdown_langfuse,
+)
 from nestor.core.config.database import DatabaseConfig
 from nestor.pipeline.conspect.graph import create_postgres_checkpointer, create_psycopg_pool
 from nestor.pipeline.orchestrator import PipelineOrchestrator
@@ -73,9 +77,12 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     if isinstance(course_repo, PostgresCourseRepository):
         await course_repo.seed_defaults()
 
+    initialize_langfuse()
+
     try:
         yield
     finally:
+        shutdown_langfuse()
         if getattr(app.state, "owns_orchestrator", False):
             await app.state.orchestrator.shutdown()
         if pg_pool is not None:

@@ -23,6 +23,10 @@ from tenacity import (
     wait_random_exponential,
 )
 
+from nestor.adapters.outbound.telemetry.langfuse import (
+    extract_gemini_usage,
+    observe_llm_generation,
+)
 from nestor.core.config.multimodal import GeminiPreprocessConfig
 from nestor.domain.contracts.dtc import DTCBlock, DTCBlockMetadata, TimeRange
 from nestor.ports.llm import (
@@ -313,9 +317,25 @@ class GeminiMultimodalBatchExtractor:
             reraise=True,
         )
 
-        async for attempt in retrier:
-            with attempt:
-                return await _call()
+        with observe_llm_generation(
+            name="gemini.multimodal_extract",
+            model=target_model,
+            input_data={
+                "prompt": prompt,
+                "file_count": len(files),
+            },
+            model_parameters={"temperature": 0.0},
+            metadata={"response_model": DTCBatchExtractionResponse.__name__},
+        ) as generation:
+            async for attempt in retrier:
+                with attempt:
+                    raw_response = await _call()
+                    if generation is not None:
+                        generation.update(
+                            output=raw_response.text or "",
+                            usage_details=extract_gemini_usage(raw_response),
+                        )
+                    return raw_response
 
         msg = "Retry loop exhausted without result from Gemini"
         raise LlmProviderError(msg)
