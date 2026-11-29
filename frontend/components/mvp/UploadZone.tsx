@@ -6,11 +6,11 @@ import { Button } from '@/components/ui/button'
 import type { Course, UploadLecturePayload } from '@/types/lecture'
 import { cn } from '@/lib/utils'
 
-type Props = { courses: Course[]; defaultCourseId: string; onUpload: (payload: UploadLecturePayload) => Promise<unknown>; onCourseChange?: (courseId: string) => void }
+type Props = { courses: Course[]; defaultCourseId: string; disabled?: boolean; onUpload: (payload: UploadLecturePayload) => Promise<unknown>; onCourseChange?: (courseId: string) => void }
 
 const SUPPORTED_VIDEO_EXTENSIONS = /\.(mp4|mkv|mov|webm)$/i
 
-export function UploadZone({ courses, defaultCourseId, onUpload, onCourseChange }: Props) {
+export function UploadZone({ courses, defaultCourseId, disabled = false, onUpload, onCourseChange }: Props) {
   const inputRef = useRef<HTMLInputElement>(null)
   const [file, setFile] = useState<File | null>(null)
   const [courseId, setCourseId] = useState(defaultCourseId || courses[0]?.id || '')
@@ -31,6 +31,7 @@ export function UploadZone({ courses, defaultCourseId, onUpload, onCourseChange 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     setError(null)
+    if (disabled) return setError('Cannot upload while offline. Restore network connection first.')
     if (!courseId) return setError('Choose a course before uploading.')
     if (!file) return setError('Choose a video file to upload.')
 
@@ -39,8 +40,12 @@ export function UploadZone({ courses, defaultCourseId, onUpload, onCourseChange 
       await onUpload({ courseId, file })
       setFile(null)
       if (inputRef.current) inputRef.current.value = ''
-    } catch {
-      setError('Upload could not be started. Please try again.')
+    } catch (err) {
+      setError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Upload could not be started. Please try again.',
+      )
     } finally {
       setBusy(false)
     }
@@ -84,7 +89,7 @@ export function UploadZone({ courses, defaultCourseId, onUpload, onCourseChange 
         </label>}
         <div className="mt-3 flex min-h-8 items-center justify-between gap-3">
           <p role="alert" className="text-xs text-destructive">{error}</p>
-          <Button type="submit" size="sm" disabled={busy || !file || !courseId}>
+          <Button type="submit" size="sm" disabled={disabled || busy || !file || !courseId}>
             {busy && <LoaderCircle className="size-3.5 animate-spin" />}
             {busy ? 'Starting…' : 'Start processing'}
           </Button>

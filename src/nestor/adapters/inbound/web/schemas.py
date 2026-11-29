@@ -291,11 +291,16 @@ class SessionDetailResponse(BaseModel):
     updated_at: datetime
     started_at: datetime | None = None
     completed_at: datetime | None = None
+    title: str | None = None
+    course_id: str | None = None
+    source_name: str | None = None
+    pdf_url: str | None = None
 
     @classmethod
     def from_inspection(cls, inspection: CheckpointInspection) -> Self:
         """Construct an HTTP response model from a ``CheckpointInspection`` snapshot."""
         session = inspection.session
+        course_meta = session.course_metadata
         return cls(
             session_id=session.session_id,
             thread_id=session.thread_id,
@@ -317,4 +322,24 @@ class SessionDetailResponse(BaseModel):
             updated_at=session.updated_at,
             started_at=session.started_at,
             completed_at=session.completed_at,
+            title=course_meta.lecture_title if course_meta is not None else None,
+            course_id=course_meta.course_id if course_meta is not None else None,
+            source_name=session.video_path.name if session.video_path is not None else None,
         )
+
+
+class CourseItem(BaseModel):
+    """Course option displayed in the dashboard upload and filter controls."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    id: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+
+
+class CoursesResponse(BaseModel):
+    """Payload returned by ``GET /courses``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    courses: list[CourseItem] = Field(default_factory=list)

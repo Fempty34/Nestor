@@ -2,11 +2,19 @@
 
 from enum import StrEnum
 from functools import lru_cache
+from pathlib import Path
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 import nestor
+
+
+class PipelineMode(StrEnum):
+    """Pipeline execution wiring mode for the web adapter."""
+
+    PRODUCTION = "production"
+    DEMO = "demo"
 
 
 class Environment(StrEnum):
@@ -88,6 +96,43 @@ class WebServerSettings(BaseSettings):
         ge=0,
         description="Maximum historical stream events retained per session for late subscribers.",
     )
+    pipeline_mode: PipelineMode = Field(
+        default=PipelineMode.PRODUCTION,
+        description="Pipeline adapter wiring mode ('production' or local offline 'demo').",
+    )
+    upload_dir: Path | None = Field(
+        default=None,
+        description="Optional directory for uploaded lecture recordings; uses ephemeral temp dir when None.",
+    )
+    demo_stage_delay_seconds: float = Field(
+        default=0.35,
+        ge=0.0,
+        description="Optional simulated delay per stage in demo pipeline mode for real-time WS observation.",
+    )
+    use_real_tectonic: bool = Field(
+        default=False,
+        description="Use real TectonicCompiler even in demo mode when tectonic binary is available.",
+    )
+    hitl_pause_after_preprocessing: bool = Field(
+        default=False,
+        description="Default HitlPolicy flag to pause immediately after preprocessing.",
+    )
+    hitl_pause_before_compile_on_ambiguous_math: bool = Field(
+        default=False,
+        description="Default HitlPolicy flag to pause before compilation on low-confidence DTC blocks.",
+    )
+    hitl_pause_before_completion: bool = Field(
+        default=False,
+        description="Default HitlPolicy flag to pause before completion for human review.",
+    )
+
+    @field_validator("pipeline_mode", mode="before")
+    @classmethod
+    def _normalize_pipeline_mode(cls, value: object) -> object:
+        """Accept case-insensitive pipeline mode names from environment variables."""
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
 
     @field_validator("log_level", mode="before")
     @classmethod

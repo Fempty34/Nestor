@@ -148,13 +148,15 @@ export function HitlReviewWorkspace({ lectureId }: { lectureId: string }) {
     }
   }, [lecture?.hasPdf, lecture?.title])
 
-  // Subscribe to WebSocket updates when pipeline is active or paused for HITL resumption.
-  const lectureStatus = lecture?.status ?? null
+  // Subscribe to WebSocket updates once loaded while the session is not terminal.
+  const lectureIdLoaded = lecture?.id ?? null
+  const isTerminal =
+    lecture?.status === 'completed' || lecture?.status === 'failed'
   useEffect(() => {
-    if (!lectureStatus || lectureStatus === 'completed' || lectureStatus === 'failed') {
+    if (!lectureIdLoaded || isTerminal) {
       return
     }
-    const unsubscribe = subscribeToSessionEvents(lectureId, {
+    const unsubscribe = subscribeToSessionEvents(lectureIdLoaded, {
       onEvent: (event) => {
         setLecture((current) => (current ? applyStreamEvent(current, event) : current))
       },
@@ -163,9 +165,10 @@ export function HitlReviewWorkspace({ lectureId }: { lectureId: string }) {
       },
     })
     return unsubscribe
-  }, [lectureId, lectureStatus])
+  }, [lectureIdLoaded, isTerminal])
 
   // Refresh full CheckpointInspection when transitioning into hitl_pause or completed.
+  const lectureStatus = lecture?.status ?? null
   useEffect(() => {
     if (!lectureStatus) return
     const previous = prevStatusRef.current
@@ -509,6 +512,28 @@ export function HitlReviewWorkspace({ lectureId }: { lectureId: string }) {
               <span>
                 Pipeline completed. Inspect the final LaTeX source, KaTeX rendering, Critic report, and compiled PDF below.
               </span>
+            </div>
+          </div>
+        )}
+
+        {lecture.status === 'failed' && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-xs text-red-100"
+          >
+            <div className="flex items-start gap-2.5">
+              <CircleAlert className="mt-0.5 size-4 shrink-0 text-destructive" />
+              <div>
+                <p className="font-medium">
+                  Pipeline Failed
+                  {(lecture.compilerErrors?.length ?? 0) > 0
+                    ? ` (${lecture.compilerErrors?.length} LaTeX compilation diagnostic${lecture.compilerErrors?.length === 1 ? '' : 's'})`
+                    : ''}
+                </p>
+                <p className="mt-0.5 text-red-200/90">
+                  {lecture.error || 'Compilation or processing failed. Inspect the highlighted LaTeX lines and diagnostics below.'}
+                </p>
+              </div>
             </div>
           </div>
         )}

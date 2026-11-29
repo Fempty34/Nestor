@@ -34,6 +34,7 @@ type Props = {
   onRetry: (id: string) => Promise<void>
   onReplace: (id: string, file: File) => Promise<void>
   onDownload: (id: string) => Promise<void>
+  onActionError?: (message: string) => void
 }
 
 const statusText: Record<LectureStatus, string> = {
@@ -120,21 +121,34 @@ function formatLogTime(timestamp: string): string {
   })
 }
 
-export function PipelineCard({ lecture, course, onRetry, onReplace, onDownload }: Props) {
+export function PipelineCard({ lecture, course, onRetry, onReplace, onDownload, onActionError }: Props) {
   const fileInput = useRef<HTMLInputElement>(null)
   const [open, setOpen] = useState(false)
   const [logOpen, setLogOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [downloading, setDownloading] = useState(false)
+  const [cardError, setCardError] = useState<string | null>(null)
 
   const isActive = ACTIVE_STATUSES.has(lecture.status)
   const isLiveStreaming = isActive && lecture.status !== 'pending'
   const statusStyle = getStatusBadgeStyle(lecture.status)
+  const compilerErrors = lecture.compilerErrors ?? []
+  const canInspectFailed =
+    lecture.status === 'failed' && (Boolean(lecture.draftTex) || compilerErrors.length > 0)
+
+  const reportError = (err: unknown, fallback: string) => {
+    const message = err instanceof Error && err.message ? err.message : fallback
+    setCardError(message)
+    onActionError?.(message)
+  }
 
   const handleRetry = async () => {
     setBusy(true)
+    setCardError(null)
     try {
       await onRetry(lecture.id)
+    } catch (err) {
+      reportError(err, `Could not retry "${lecture.title}".`)
     } finally {
       setBusy(false)
     }
@@ -143,8 +157,11 @@ export function PipelineCard({ lecture, course, onRetry, onReplace, onDownload }
   const handleReplace = async (file?: File) => {
     if (!file) return
     setBusy(true)
+    setCardError(null)
     try {
       await onReplace(lecture.id, file)
+    } catch (err) {
+      reportError(err, `Could not replace source for "${lecture.title}".`)
     } finally {
       setBusy(false)
     }
@@ -152,8 +169,11 @@ export function PipelineCard({ lecture, course, onRetry, onReplace, onDownload }
 
   const handleDownload = async () => {
     setDownloading(true)
+    setCardError(null)
     try {
       await onDownload(lecture.id)
+    } catch (err) {
+      reportError(err, `Could not download PDF for "${lecture.title}".`)
     } finally {
       setDownloading(false)
     }
@@ -181,6 +201,19 @@ export function PipelineCard({ lecture, course, onRetry, onReplace, onDownload }
           <span className="hidden rounded border border-border px-1.5 py-0.5 text-[11px] text-muted-foreground sm:inline">
             {course?.name ?? 'Course'}
           </span>
+          {compilerErrors.length > 0 && (
+            <span
+              className={cn(
+                'inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium',
+                lecture.status === 'failed'
+                  ? 'border-destructive/30 bg-destructive/10 text-red-300'
+                  : 'border-warning/30 bg-warning/10 text-amber-200',
+              )}
+            >
+              <CircleAlert className="size-3" />
+              {compilerErrors.length} TeX error{compilerErrors.length === 1 ? '' : 's'}
+            </span>
+          )}
           <span
             className={cn(
               'ml-auto inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium',
@@ -202,7 +235,7 @@ export function PipelineCard({ lecture, course, onRetry, onReplace, onDownload }
           </span>
         </button>
 
-        {(lecture.status === 'hitl_pause' || lecture.status === 'completed') && (
+        {(lecture.status === 'hitl_pause' || lecture.status === 'completed' || canInspectFailed) && (
           <Link
             href={`/lectures/${encodeURIComponent(lecture.id)}`}
             className={cn(
@@ -219,6 +252,11 @@ export function PipelineCard({ lecture, course, onRetry, onReplace, onDownload }
               <>
                 <FilePenLine className="size-3.5" />
                 Review &amp; Edit
+              </>
+            ) : canInspectFailed ? (
+              <>
+                <Eye className="size-3.5" />
+                Inspect Errors
               </>
             ) : (
               <>
@@ -327,7 +365,19 @@ export function PipelineCard({ lecture, course, onRetry, onReplace, onDownload }
                 <CircleAlert className="mt-0.5 size-4 shrink-0 text-destructive" />
                 {lecture.error || 'Processing failed. Try again or replace the source video.'}
               </p>
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
+                {canInspectFailed && (
+                  <Link
+                    href={`/lectures/${encodeURIComponent(lecture.id)}`}
+                    className={cn(
+                      buttonVariants({ variant: 'outline', size: 'sm' }),
+                      'h-7 gap-1.5 text-xs',
+                    )}
+                  >
+                    <Eye className="size-3.5" />
+                    Inspect LaTeX
+                  </Link>
+                )}
                 <Button
                   size="sm"
                   variant="outline"
@@ -361,6 +411,53 @@ export function PipelineCard({ lecture, course, onRetry, onReplace, onDownload }
                 />
               </div>
             </div>
+          )}
+
+          {compilerErrors.length > 0 && (
+            <div
+              aria-label={`TeX compilation diagnostics for ${lecture.title}`}
+              className="mt-3 rounded-md border border-destructive/25 bg-zinc-950/75 p-3"
+            >
+              <div className="flex items-center justify-between gap-2 text-xs font-medium text-red-200">
+                <span className="flex items-center gap-1.5">
+                  <CircleAlert className="size-3.5 text-destructive" />
+                  TeX Compilation Diagnostics ({compilerErrors.length})
+                </span>
+                {lecture.status === 'patching' && (
+                  <span className="text-[11px] font-normal text-amber-200">
+                    Auto-patching in progress…
+                  </span>
+                )}
+              </div>
+              <ul className="mt-2 flex flex-col gap-1.5">
+                {compilerErrors.map((err, idx) => (
+                  <li
+                    key={`${err.kind}-${err.line ?? 'x'}-${idx}`}
+                    className="rounded border border-destructive/20 bg-destructive/5 px-2.5 py-1.5 text-[11px]"
+                  >
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-red-300">
+                      <span className="uppercase">{err.kind}</span>
+                      {err.line !== null && <span>Line {err.line}</span>}
+                    </div>
+                    <p className="mt-0.5 text-zinc-200">{err.message}</p>
+                    {err.context && (
+                      <pre className="mt-1 overflow-x-auto font-mono text-[10px] text-zinc-400">
+                        {err.context}
+                      </pre>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {cardError && (
+            <p
+              role="alert"
+              className="mt-3 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-red-200"
+            >
+              {cardError}
+            </p>
           )}
 
           <Collapsible open={logOpen} onOpenChange={setLogOpen} className="mt-4">
