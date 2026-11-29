@@ -23,6 +23,7 @@ from nestor.adapters.inbound.web.logging import (
 from nestor.adapters.inbound.web.middleware import register_middlewares
 from nestor.adapters.inbound.web.routes import (
     admin_logs_router,
+    admin_stats_router,
     config_router,
     courses_router,
     health_router,
@@ -31,6 +32,11 @@ from nestor.adapters.inbound.web.routes import (
 )
 from nestor.adapters.inbound.web.runtime import build_orchestrator_for_settings
 from nestor.adapters.inbound.web.settings import WebServerSettings, get_settings
+from nestor.adapters.outbound.storage.analytics import (
+    AnalyticsRepository,
+    InMemoryAnalyticsRepository,
+    PostgresAnalyticsRepository,
+)
 from nestor.adapters.outbound.storage.course_repository import (
     CourseRepository,
     InMemoryCourseRepository,
@@ -123,6 +129,7 @@ def create_app(
     broadcaster: EventBroadcaster | None = None,
     course_repository: CourseRepository | None = None,
     runtime_config_store: RuntimeConfigStore | None = None,
+    analytics_repository: AnalyticsRepository | None = None,
     log_buffer: RingBufferLogHandler | None = None,
 ) -> FastAPI:
     """Create and configure a FastAPI application instance.
@@ -156,6 +163,7 @@ def create_app(
     db_engine: AsyncEngine | None = None
     pg_checkpointer_pool: AsyncConnectionPool[AsyncConnection[DictRow]] | None = None
     pg_session_manager: PostgresSessionManager | None = None
+    pg_analytics_repo: PostgresAnalyticsRepository | None = None
     resolved_course_repo: CourseRepository = course_repository or InMemoryCourseRepository()
 
     owns_orchestrator = orchestrator is None
@@ -170,6 +178,8 @@ def create_app(
         db_engine = create_async_db_engine(db_config)
         session_factory = create_session_factory(db_engine)
         pg_session_manager = PostgresSessionManager(session_factory)
+        if analytics_repository is None:
+            pg_analytics_repo = PostgresAnalyticsRepository(session_factory)
         if course_repository is None:
             resolved_course_repo = PostgresCourseRepository(session_factory)
         if runtime_config_store is None:
@@ -192,6 +202,12 @@ def create_app(
     if orchestrator is not None:
         resolved_orchestrator.add_observer(resolved_broadcaster)
 
+    resolved_analytics_repo: AnalyticsRepository = (
+        analytics_repository
+        or pg_analytics_repo
+        or InMemoryAnalyticsRepository(resolved_orchestrator.session_manager, resolved_course_repo)
+    )
+
     temp_upload_dir: tempfile.TemporaryDirectory[str] | None = None
     if resolved_settings.upload_dir is not None:
         upload_dir = Path(resolved_settings.upload_dir)
@@ -212,6 +228,7 @@ def create_app(
     app.state.orchestrator = resolved_orchestrator
     app.state.owns_orchestrator = owns_orchestrator
     app.state.course_repository = resolved_course_repo
+    app.state.analytics_repository = resolved_analytics_repo
     app.state.runtime_config_store = resolved_runtime_config_store
     app.state.db_engine = db_engine
     app.state.pg_checkpointer = None
@@ -228,6 +245,7 @@ def create_app(
 
     api_v1_router = APIRouter(prefix="/api/v1")
     api_v1_router.include_router(admin_logs_router)
+    api_v1_router.include_router(admin_stats_router)
     api_v1_router.include_router(config_router)
     api_v1_router.include_router(courses_router)
     api_v1_router.include_router(sessions_router)
