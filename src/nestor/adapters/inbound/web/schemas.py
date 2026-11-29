@@ -7,6 +7,7 @@ from typing import Any, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from nestor.adapters.inbound.web.logging import LogEntry
+from nestor.adapters.outbound.storage.analytics import AdminStatsSnapshot
 from nestor.pipeline.conspect.state import (
     AmbiguousMathSection,
     ConspectStatus,
@@ -383,4 +384,86 @@ class LogStreamEvent(BaseModel):
             request_id=entry.request_id,
             message=entry.message,
             exception=entry.exception,
+        )
+
+
+class StageDurationStatsResponse(BaseModel):
+    """Average execution durations in seconds for pipeline stages."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    preprocessing_seconds: float | None = Field(default=None, ge=0.0)
+    conspect_seconds: float | None = Field(default=None, ge=0.0)
+    compile_seconds: float | None = Field(default=None, ge=0.0)
+
+
+class ErrorBreakdownItemResponse(BaseModel):
+    """Error count grouped by diagnostic category."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    category: str = Field(min_length=1)
+    count: int = Field(ge=0)
+
+
+class CourseDistributionItemResponse(BaseModel):
+    """Per-course session counts broken down by outcome."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    course_id: str | None = None
+    course_name: str = Field(min_length=1)
+    total_sessions: int = Field(ge=0)
+    completed_sessions: int = Field(ge=0)
+    failed_sessions: int = Field(ge=0)
+    paused_sessions: int = Field(ge=0)
+
+
+class AdminStatsResponse(BaseModel):
+    """Aggregated lecture processing analytics returned by ``GET /api/v1/admin/stats``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    total_sessions: int = Field(ge=0)
+    completed_sessions: int = Field(ge=0)
+    failed_sessions: int = Field(ge=0)
+    paused_sessions: int = Field(ge=0)
+    pending_sessions: int = Field(ge=0)
+    active_sessions: int = Field(ge=0)
+    success_rate: float = Field(ge=0.0, le=1.0)
+    stage_durations: StageDurationStatsResponse
+    error_breakdown: list[ErrorBreakdownItemResponse] = Field(default_factory=list)
+    course_distribution: list[CourseDistributionItemResponse] = Field(default_factory=list)
+
+    @classmethod
+    def from_snapshot(cls, snapshot: AdminStatsSnapshot) -> Self:
+        """Build an HTTP response payload from a storage ``AdminStatsSnapshot``."""
+        return cls(
+            total_sessions=snapshot.total_sessions,
+            completed_sessions=snapshot.completed_sessions,
+            failed_sessions=snapshot.failed_sessions,
+            paused_sessions=snapshot.paused_sessions,
+            pending_sessions=snapshot.pending_sessions,
+            active_sessions=snapshot.active_sessions,
+            success_rate=snapshot.success_rate,
+            stage_durations=StageDurationStatsResponse(
+                preprocessing_seconds=snapshot.stage_durations.preprocessing_seconds,
+                conspect_seconds=snapshot.stage_durations.conspect_seconds,
+                compile_seconds=snapshot.stage_durations.compile_seconds,
+            ),
+            error_breakdown=[
+                ErrorBreakdownItemResponse(category=item.category, count=item.count)
+                for item in snapshot.error_breakdown
+            ],
+            course_distribution=[
+                CourseDistributionItemResponse(
+                    course_id=item.course_id,
+                    course_name=item.course_name,
+                    total_sessions=item.total_sessions,
+                    completed_sessions=item.completed_sessions,
+                    failed_sessions=item.failed_sessions,
+                    paused_sessions=item.paused_sessions,
+                )
+                for item in snapshot.course_distribution
+            ],
         )
