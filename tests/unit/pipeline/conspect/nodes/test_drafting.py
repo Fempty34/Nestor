@@ -135,6 +135,12 @@ class TestPreambleAndPrompts:
         assert "inputenc" in system_prompt
         assert "fontenc" in system_prompt
         assert "Do NOT emit legacy `pdflatex` encoding packages" in system_prompt
+        assert "Do NOT emit bare subscripts (`_`)" in system_prompt
+        assert r"\frac" in system_prompt
+        assert r"\dot" in system_prompt
+        assert r"\ddot" in system_prompt
+        assert r"\mathbb" in system_prompt
+        assert r"\lambda" in system_prompt
         assert "Do NOT wrap the response in Markdown code fences" in system_prompt
         assert "Do NOT fabricate or hallucinate" in system_prompt
         assert "% TODO: verify low-confidence block #" in system_prompt

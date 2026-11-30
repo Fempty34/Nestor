@@ -164,3 +164,21 @@ class TestParseLatexLogTectonicFormat:
         assert len(errors) == 1
         assert errors[0].line == 15
         assert errors[0].message == "unexpected token"
+
+    def test_tectonic_windows_path_and_missing_dollar_classification(self) -> None:
+        """Verify Windows drive-letter paths in Tectonic logs still extract line numbers."""
+        raw_log = r"error: C:\Users\nestor\tmp\lecture.tex:27: Missing $ inserted."
+        errors = parse_latex_log(raw_log)
+        assert len(errors) == 1
+        assert errors[0].line == 27
+        assert errors[0].kind == LatexErrorKind.MISSING_DELIMITER
+        assert errors[0].message == "Missing $ inserted."
+
+    def test_tectonic_error_extracts_line_from_subsequent_indicator(self) -> None:
+        """Verify Tectonic error without inline line extracts line/context from following l.<n>."""
+        raw_log = "error: Extra }, or forgotten $.\nl.19 F = G \\frac{m_1 m_2\n"
+        errors = parse_latex_log(raw_log)
+        assert len(errors) == 1
+        assert errors[0].line == 19
+        assert errors[0].kind == LatexErrorKind.MISSING_DELIMITER
+        assert errors[0].context == r"F = G \frac{m_1 m_2"

@@ -64,7 +64,8 @@ Your task is to surgically fix LaTeX compilation errors in an academic lecture d
 - Remove or replace legacy `pdflatex` encoding packages (`inputenc`, `fontenc`) if accidentally introduced; Tectonic uses native UTF-8 via XeTeX.
 - Replace undefined control sequences or unsupported macros with standard `amsmath`/`amssymb`/`mathtools` equivalents.
 - Balance unmatched braces `{{...}}`, math delimiters (`$...$`, `\\[...\\]`), and environments (`\\begin{{...}} ... \\end{{...}}`).
-- Escape unescaped LaTeX special characters (`%`, `&`, `_`, `#`, `$`) in prose when they trigger syntax errors outside math mode.
+- Fix `Missing $ inserted`, `Extra }}, or forgotten $`, and partial-compile math-mode errors by wrapping the entire unwrapped math expression in `$...$` or a display math environment (`\\[...\\]`, `equation`, `align*`). NEVER leave bare subscripts (`_`), superscripts (`^`), or math macros (`\\frac`, `\\dot`, `\\ddot`, `\\mathbb`, `\\lambda`) outside `$...$` or display math environments.
+- Escape unescaped LaTeX special characters (`%`, `&`, `_`, `#`, `$`) in non-math prose when they trigger syntax errors outside math mode (do not escape `_` or `^` inside math expressions—wrap the math expression in `$...$` instead).
 
 ### 3. Strict Output Rules
 - Emit the COMPLETE repaired `.tex` file starting with `\\documentclass` and ending with `\\end{{document}}`.
@@ -164,9 +165,11 @@ def build_patching_user_prompt(
         f"### Failing Line-Numbered LaTeX Source\n{numbered_latex}",
         (
             "### Repair Task\n"
-            "Fix every compilation error reported in the diagnostics and raw compiler output above, "
-            "preserving all mathematical content and structure, and output the complete repaired "
-            "`.tex` file."
+            "Fix every compilation error reported in the diagnostics and raw compiler output above—"
+            "including any `Missing $ inserted` or partial-compile math-mode failures caused by "
+            "bare subscripts (`_`), superscripts (`^`), or math macros outside `$...$` or display "
+            "math environments—preserving all mathematical content and structure, and output the "
+            "complete repaired `.tex` file."
         ),
     ]
     return "\n\n".join(sections)

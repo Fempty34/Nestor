@@ -1,6 +1,7 @@
 """Critic agent node for rigorous mathematical validation and hallucination elimination."""
 
 import logging
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any
 
@@ -35,6 +36,133 @@ CRITIC_CATEGORIES: tuple[str, ...] = (
     "notation",
     "terminology",
 )
+
+_MATH_ENVIRONMENTS: frozenset[str] = frozenset(
+    {
+        "math",
+        "displaymath",
+        "equation",
+        "equation*",
+        "align",
+        "align*",
+        "flalign",
+        "flalign*",
+        "eqnarray",
+        "eqnarray*",
+        "gather",
+        "gather*",
+        "multline",
+        "multline*",
+        "cases",
+    }
+)
+
+_VERBATIM_ENVIRONMENTS: frozenset[str] = frozenset({"verbatim", "lstlisting", "minted"})
+
+_SKIP_TEXT_COMMANDS: frozenset[str] = frozenset(
+    {"label", "ref", "eqref", "pageref", "cite", "url", "href", "texttt", "includegraphics"}
+)
+
+_MATH_ONLY_MACROS: frozenset[str] = frozenset(
+    {
+        "frac",
+        "dfrac",
+        "tfrac",
+        "dot",
+        "ddot",
+        "mathbb",
+        "mathcal",
+        "mathfrak",
+        "mathrm",
+        "mathbf",
+        "boldsymbol",
+        "vec",
+        "hat",
+        "bar",
+        "tilde",
+        "sqrt",
+        "sum",
+        "prod",
+        "int",
+        "oint",
+        "lim",
+        "limsup",
+        "liminf",
+        "sin",
+        "cos",
+        "tan",
+        "log",
+        "ln",
+        "exp",
+        "det",
+        "dim",
+        "ker",
+        "to",
+        "mapsto",
+        "implies",
+        "iff",
+        "forall",
+        "exists",
+        "in",
+        "notin",
+        "subset",
+        "subseteq",
+        "cup",
+        "cap",
+        "times",
+        "cdot",
+        "pm",
+        "mp",
+        "leq",
+        "geq",
+        "neq",
+        "approx",
+        "equiv",
+        "infty",
+        "partial",
+        "nabla",
+        "alpha",
+        "beta",
+        "gamma",
+        "delta",
+        "epsilon",
+        "varepsilon",
+        "zeta",
+        "eta",
+        "theta",
+        "vartheta",
+        "iota",
+        "kappa",
+        "lambda",
+        "mu",
+        "nu",
+        "xi",
+        "pi",
+        "rho",
+        "sigma",
+        "tau",
+        "upsilon",
+        "phi",
+        "varphi",
+        "chi",
+        "psi",
+        "omega",
+        "Gamma",
+        "Delta",
+        "Theta",
+        "Lambda",
+        "Xi",
+        "Pi",
+        "Sigma",
+        "Upsilon",
+        "Phi",
+        "Psi",
+        "Omega",
+    }
+)
+
+_ENV_TAG_RE = re.compile(r"^\\(begin|end)\{([a-zA-Z*]+)\}")
+_CMD_NAME_RE = re.compile(r"^\\([a-zA-Z]+)")
 
 type CriticNode = Callable[[ConspectState], Awaitable[dict[str, Any]]]
 
@@ -90,9 +218,10 @@ Your sole responsibility is to verify a generated LaTeX lecture draft (written i
    - Every theorem, formula, definition, numerical value, and proof claim MUST be grounded in the source DTC blocks.
    - Flag ANY fabricated formulas, invented lemmas, ungrounded examples, or extrapolated claims absent from the DTC source.
    - For blocks marked `LOW CONFIDENCE` (confidence < {LOW_CONFIDENCE_THRESHOLD:.2f}), verify that the draft does NOT guess or hallucinate unreadable details; uncertain parts must remain guarded (e.g. `% TODO: verify low-confidence block #<index>`) or omitted.
-4. **Completeness & Notation Consistency**:
+4. **Completeness, Math-Mode Hygiene & Notation Consistency**:
    - Flag omitted core theorems, definitions, or formulas from high-confidence DTC blocks (`omission`).
    - Flag conflicting notation across sections (e.g. changing variable roles without redefinition).
+   - Flag ANY unwrapped math tokens in prose outside `$...$` or display math environments (`\\[...\\]`, `equation`, `align`, `align*`, `gather`)—including bare subscripts (`_`), superscripts (`^`), or math macros (`\\frac`, `\\dot`, `\\ddot`, `\\mathbb`, `\\lambda`, Greek letters)—as `severity="error"` (`category="notation"`) requiring Drafting revision.
 
 ### 2. Structured Output & Line-Level Location Contract
 Return a structured `CritiqueReport` JSON object in clear technical English:
@@ -177,6 +306,214 @@ def build_critic_user_prompt(
     return "\n\n".join(sections)
 
 
+def _skip_braced_group(text: str, start: int) -> int | None:
+    """Return index right after a balanced ``{...}`` group starting at ``start``."""
+    n = len(text)
+    cursor = start
+    while cursor < n and text[cursor].isspace():
+        cursor += 1
+    if cursor >= n or text[cursor] != "{":
+        return None
+    depth = 0
+    while cursor < n:
+        ch = text[cursor]
+        if ch == "\\" and cursor + 1 < n:
+            cursor += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return cursor + 1
+        cursor += 1
+    return None
+
+
+def _extract_token_around(line: str, index: int) -> str:
+    """Extract a short whitespace-delimited token around ``index`` for diagnostics."""
+    start = index
+    while start > 0 and not line[start - 1].isspace():
+        start -= 1
+    end = index + 1
+    while end < len(line) and not line[end].isspace():
+        end += 1
+    return line[start:end]
+
+
+def detect_unwrapped_math_issues(draft_tex: str) -> list[CritiqueIssue]:
+    """Detect bare subscripts, superscripts, and math macros outside math mode.
+
+    Scans the document body (after ``\\begin{document}`` if present) while tracking
+    ``$...$``, ``$$...$$``, ``\\(...\\)``, ``\\[...\\]``, and standard math/verbatim
+    environments so that any unwrapped math tokens in prose are deterministically
+    flagged as ``CritiqueSeverity.ERROR`` requiring Drafting revision.
+    """
+    if not draft_tex.strip():
+        return []
+
+    lines = draft_tex.splitlines()
+    has_begin_doc = any("\\begin{document}" in ln for ln in lines)
+
+    in_body = not has_begin_doc
+    in_inline_dollar = False
+    in_double_dollar = False
+    in_inline_parens = False
+    in_display_brackets = False
+    env_stack: list[str] = []
+    issues: list[CritiqueIssue] = []
+
+    for line_num, raw_line in enumerate(lines, start=1):
+        if not in_body:
+            if "\\begin{document}" in raw_line:
+                in_body = True
+            continue
+
+        if "\\end{document}" in raw_line:
+            break
+
+        if not raw_line.strip():
+            in_inline_dollar = False
+            continue
+
+        offending_tokens: list[str] = []
+        i = 0
+        n = len(raw_line)
+
+        while i < n:
+            ch = raw_line[i]
+
+            if ch == "%":
+                break
+
+            if ch == "\\" and i + 1 < n:
+                nxt = raw_line[i + 1]
+                if nxt in {"\\", "$", "_", "^", "%", "&", "#", "{", "}"}:
+                    i += 2
+                    continue
+                if nxt == "(" and not (
+                    env_stack or in_display_brackets or in_double_dollar or in_inline_dollar
+                ):
+                    in_inline_parens = True
+                    i += 2
+                    continue
+                if nxt == ")" and in_inline_parens:
+                    in_inline_parens = False
+                    i += 2
+                    continue
+                if nxt == "[" and not (
+                    env_stack or in_inline_parens or in_double_dollar or in_inline_dollar
+                ):
+                    in_display_brackets = True
+                    i += 2
+                    continue
+                if nxt == "]" and in_display_brackets:
+                    in_display_brackets = False
+                    i += 2
+                    continue
+
+                env_match = _ENV_TAG_RE.match(raw_line[i:])
+                if env_match:
+                    tag_kind, env_name = env_match.group(1), env_match.group(2).lower()
+                    if env_name in _MATH_ENVIRONMENTS or env_name in _VERBATIM_ENVIRONMENTS:
+                        if tag_kind == "begin":
+                            env_stack.append(env_name)
+                        elif env_stack and env_stack[-1] == env_name:
+                            env_stack.pop()
+                        elif env_name in env_stack:
+                            while env_stack and env_stack.pop() != env_name:
+                                pass
+                    i += len(env_match.group(0))
+                    continue
+
+                in_math_or_verbatim = (
+                    bool(env_stack)
+                    or in_inline_dollar
+                    or in_double_dollar
+                    or in_inline_parens
+                    or in_display_brackets
+                )
+                cmd_match = _CMD_NAME_RE.match(raw_line[i:])
+                if cmd_match:
+                    cmd_name = cmd_match.group(1)
+                    after_cmd = i + len(cmd_match.group(0))
+                    if not in_math_or_verbatim:
+                        if cmd_name in _SKIP_TEXT_COMMANDS:
+                            cursor = after_cmd
+                            while cursor < n and raw_line[cursor].isspace():
+                                cursor += 1
+                            if cursor < n and raw_line[cursor] == "[":
+                                close_bracket = raw_line.find("]", cursor + 1)
+                                if close_bracket != -1:
+                                    cursor = close_bracket + 1
+                            after_arg = _skip_braced_group(raw_line, cursor)
+                            if after_arg is not None:
+                                if cmd_name == "href":
+                                    after_second = _skip_braced_group(raw_line, after_arg)
+                                    if after_second is not None:
+                                        after_arg = after_second
+                                i = after_arg
+                                continue
+                        if cmd_name in _MATH_ONLY_MACROS:
+                            token = _extract_token_around(raw_line, i)
+                            if token not in offending_tokens:
+                                offending_tokens.append(token)
+                    i = after_cmd
+                    continue
+
+                i += 2
+                continue
+
+            if ch == "$":
+                if i + 1 < n and raw_line[i + 1] == "$":
+                    if not (
+                        env_stack or in_inline_parens or in_display_brackets or in_inline_dollar
+                    ):
+                        in_double_dollar = not in_double_dollar
+                    i += 2
+                    continue
+                if not (env_stack or in_inline_parens or in_display_brackets or in_double_dollar):
+                    in_inline_dollar = not in_inline_dollar
+                i += 1
+                continue
+
+            in_math_or_verbatim = (
+                bool(env_stack)
+                or in_inline_dollar
+                or in_double_dollar
+                or in_inline_parens
+                or in_display_brackets
+            )
+            if not in_math_or_verbatim and ch in {"_", "^"}:
+                token = _extract_token_around(raw_line, i)
+                if token not in offending_tokens:
+                    offending_tokens.append(token)
+
+            i += 1
+
+        if offending_tokens:
+            preview = ", ".join(f"`{tok}`" for tok in offending_tokens[:3])
+            issues.append(
+                CritiqueIssue(
+                    line=line_num,
+                    end_line=line_num,
+                    excerpt=raw_line.strip(),
+                    severity=CritiqueSeverity.ERROR,
+                    category="notation",
+                    description=(
+                        f"Unwrapped math token(s) outside math mode on line {line_num}: {preview}."
+                    ),
+                    suggestion=(
+                        "Wrap the mathematical expression in $...$ (or a display math environment "
+                        "such as \\[...\\] or equation), or escape literal underscores with \\_ "
+                        "if non-mathematical."
+                    ),
+                )
+            )
+
+    return issues
+
+
 def normalize_critique_report(report: CritiqueReport, draft_tex: str) -> CritiqueReport:
     """Enforce acceptance invariants and sanitize line-level error locations.
 
@@ -227,6 +564,17 @@ def normalize_critique_report(report: CritiqueReport, draft_tex: str) -> Critiqu
                 suggestion=issue.suggestion,
             )
         )
+
+    existing_error_lines = {
+        issue.line
+        for issue in normalized_issues
+        if issue.severity == CritiqueSeverity.ERROR and issue.line is not None
+    }
+    for math_issue in detect_unwrapped_math_issues(draft_tex):
+        if math_issue.line not in existing_error_lines:
+            normalized_issues.append(math_issue)
+            if math_issue.line is not None:
+                existing_error_lines.add(math_issue.line)
 
     has_blocking_error = any(
         issue.severity == CritiqueSeverity.ERROR for issue in normalized_issues
