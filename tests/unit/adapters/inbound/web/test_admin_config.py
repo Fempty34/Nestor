@@ -1,5 +1,6 @@
 """API tests for /api/v1/admin/config, secret masking, audit logging, and admin auth."""
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -7,6 +8,7 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from nestor.adapters.inbound.web.app import create_app
+from nestor.adapters.inbound.web.env_service import EnvService
 from nestor.adapters.inbound.web.routes.admin_config import mask_database_url, mask_secret
 from nestor.adapters.inbound.web.settings import Environment, LogLevel, WebServerSettings
 
@@ -16,6 +18,7 @@ def _make_client(
     admin_token: str | None = "super-secret-admin-token",
     environment: Environment = Environment.TEST,
     database_url: str | None = None,
+    env_file: Path | None = None,
 ) -> TestClient:
     settings = WebServerSettings(
         _env_file=None,  # type: ignore[call-arg]
@@ -24,7 +27,8 @@ def _make_client(
         admin_token=admin_token,  # type: ignore[arg-type]
         database_url=database_url,
     )
-    app = create_app(settings=settings)
+    env_service = EnvService(env_path=env_file) if env_file is not None else None
+    app = create_app(settings=settings, env_service=env_service)
     return TestClient(app)
 
 
@@ -251,3 +255,66 @@ class TestAdminConfigEndpoints:
                 json={"database_url": "postgresql://attacker:pw@evil/db"},
             )
         assert resp.status_code == 422
+
+    def test_patch_admin_config_partial_single_setting_and_float_fps(self) -> None:
+        """PATCH /api/v1/admin/config succeeds for single-field updates and fractional fps."""
+        headers = {"X-Admin-Token": "admin-partial-token"}
+        with _make_client(admin_token="admin-partial-token") as client:
+            single_resp = client.patch(
+                "/api/v1/admin/config",
+                headers=headers,
+                json={"log_level": "WARNING"},
+            )
+            assert single_resp.status_code == 200
+            single_body = single_resp.json()
+            assert single_body["config"]["log_level"] == "WARNING"
+            assert single_body["config"]["fps"] == 0.5
+            assert single_body["config"]["segment_duration"] == 300.0
+            assert single_body["overrides"] == {"log_level": "WARNING"}
+
+            fps_resp = client.patch(
+                "/api/v1/admin/config",
+                headers=headers,
+                json={"fps": 0.25},
+            )
+            assert fps_resp.status_code == 200
+            fps_body = fps_resp.json()
+            assert fps_body["config"]["fps"] == 0.25
+            assert fps_body["config"]["log_level"] == "WARNING"
+            assert fps_body["overrides"] == {"log_level": "WARNING", "fps": 0.25}
+
+    def test_put_admin_env_api_key_only_succeeds_without_preprocessing_fields(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Saving only API keys via /api/v1/admin/env succeeds without runtime preprocessing fields."""
+        env_file = tmp_path / ".env"
+        env_file.write_text("GEMINI_API_KEY=old-key\n", encoding="utf-8")
+        monkeypatch.setenv("GEMINI_API_KEY", "old-key")
+
+        headers = {"X-Admin-Token": "admin-env-token"}
+        with _make_client(admin_token="admin-env-token", env_file=env_file) as client:
+            env_resp = client.put(
+                "/api/v1/admin/env",
+                headers=headers,
+                json={"values": {"GEMINI_API_KEY": "AIzaSyUpdatedKey1234"}},
+            )
+            assert env_resp.status_code == 200
+            assert env_resp.json()["updated_keys"] == ["GEMINI_API_KEY"]
+
+            cfg_resp = client.get("/api/v1/admin/config", headers=headers)
+            assert cfg_resp.status_code == 200
+            cfg_body = cfg_resp.json()
+            assert cfg_body["config"]["fps"] == 0.5
+            assert cfg_body["config"]["segment_duration"] == 300.0
+
+            env_get = client.get("/api/v1/admin/env", headers=headers)
+            assert env_get.status_code == 200
+            gemini_entry = next(
+                item
+                for entries in env_get.json()["groups"].values()
+                for item in entries
+                if item["key"] == "GEMINI_API_KEY"
+            )
+            assert gemini_entry["masked_value"] == "AIza***1234"
