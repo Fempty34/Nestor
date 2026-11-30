@@ -136,22 +136,21 @@ export function AdminConfigView({
     return validateConfig(draft)
   }, [draft])
 
-  const hasValidationErrors = Object.keys(validationErrors).length > 0
-
   const changedPatch = useMemo<RuntimeConfigUpdate>(() => {
     if (!draft || !configResponse?.config) return {}
     const base = configResponse.config
     const patch: RuntimeConfigUpdate = {}
     ;(Object.keys(draft) as Array<keyof RuntimeConfig>).forEach((key) => {
-      if (draft[key] !== base[key]) {
+      if (!Object.is(draft[key], base[key])) {
         Object.assign(patch, { [key]: draft[key] })
       }
     })
     return patch
   }, [draft, configResponse])
 
-  const changedKeys = Object.keys(changedPatch)
+  const changedKeys = Object.keys(changedPatch) as Array<keyof RuntimeConfig>
   const isDirty = changedKeys.length > 0
+  const hasValidationErrors = changedKeys.some((key) => Boolean(validationErrors[key]))
 
   const handleReset = useCallback(() => {
     if (configResponse?.config) {
@@ -506,8 +505,8 @@ export function AdminConfigView({
               <Input
                 id="cfg-fps"
                 type="number"
-                step="0.1"
-                min="0.05"
+                step="any"
+                min="0.01"
                 max="30"
                 value={Number.isNaN(draft.fps) ? '' : draft.fps}
                 onChange={(e) =>
@@ -529,7 +528,7 @@ export function AdminConfigView({
               <Input
                 id="cfg-segment"
                 type="number"
-                step="10"
+                step="any"
                 min="1"
                 max="3600"
                 value={Number.isNaN(draft.segment_duration) ? '' : draft.segment_duration}
