@@ -40,7 +40,7 @@ from nestor.pipeline.session import (
     SessionStatus,
 )
 from nestor.ports.audio import AudioExecutionError
-from nestor.ports.compiler import LatexErrorKind
+from nestor.ports.compiler import CompilationResult, LatexErrorKind
 
 
 def _valid_tex(metadata: CourseMetadata) -> str:
@@ -829,3 +829,116 @@ class TestConcurrencyCancellationAndShutdown:
         assert not session_dir.exists()
         with pytest.raises(SessionNotFoundError):
             await orchestrator.get_session(session.session_id)
+
+
+class TestCompletedPdfInvariant:
+    """Verifies that COMPLETED sessions always persist non-empty pdf_bytes before notification."""
+
+    @pytest.mark.asyncio
+    async def test_refuses_completed_when_compiler_returns_empty_pdf(
+        self,
+        synthetic_lecture: LectureDTC,
+    ) -> None:
+        """A compiler reporting success with empty pdf_bytes must transition to FAILED."""
+
+        class EmptyPdfCompiler(FakeTexCompiler):
+            async def compile(self, tex_source, *, output_filename="document.pdf", timeout=None):
+                return CompilationResult(
+                    success=True,
+                    pdf_bytes=b"",
+                    errors=[],
+                    log="Empty output",
+                    output_filename=output_filename,
+                )
+
+        clean_tex = _valid_tex(synthetic_lecture.course_metadata)
+        orchestrator = PipelineOrchestrator(
+            llm_client=FakeLlmClient(default_response=clean_tex),
+            critic_llm_client=FakeLlmClient(
+                default_response=CritiqueReport(accepted=True, summary="OK", issues=[])
+            ),
+            tex_compiler=EmptyPdfCompiler(),
+        )
+
+        dispatched = await orchestrator.dispatch_from_lecture(synthetic_lecture)
+        result = await orchestrator.wait_for_session(dispatched.session_id)
+
+        assert result.status == SessionStatus.FAILED
+        assert result.pdf_bytes is None
+        assert result.error_message is not None
+
+    @pytest.mark.asyncio
+    async def test_transition_invariant_blocks_completed_without_pdf_bytes(
+        self,
+        synthetic_lecture: LectureDTC,
+    ) -> None:
+        """_transition never transitions to COMPLETED when pdf_bytes is None or empty."""
+        orchestrator = PipelineOrchestrator()
+        session = await orchestrator.session_manager.create_session(
+            lecture=synthetic_lecture,
+        )
+        await orchestrator.session_manager.transition(
+            session.session_id,
+            SessionStatus.PREPROCESSING,
+        )
+        await orchestrator.session_manager.transition(
+            session.session_id,
+            SessionStatus.AGENT_LOOP,
+        )
+
+        result = await orchestrator._transition(
+            session.session_id,
+            SessionStatus.COMPLETED,
+            pdf_bytes=b"",
+        )
+
+        assert result.status == SessionStatus.FAILED
+        assert result.pdf_bytes is None
+        assert result.error_message is not None
+
+    @pytest.mark.asyncio
+    async def test_pdf_bytes_persisted_before_completed_event_emitted(
+        self,
+        synthetic_lecture: LectureDTC,
+    ) -> None:
+        """pdf_bytes is already committed in session_manager when COMPLETED event fires."""
+        observed_persisted_pdfs: list[bytes | None] = []
+
+        class VerifyingObserver:
+            async def on_session_transition(self, session, event) -> None:
+                if session.status == SessionStatus.COMPLETED:
+                    stored = await orchestrator.session_manager.get_session(session.session_id)
+                    observed_persisted_pdfs.append(stored.pdf_bytes)
+
+            async def on_graph_node_update(
+                self, session_id, thread_id, node_name, state_update
+            ) -> None:
+                return None
+
+            async def on_stage_progress(
+                self,
+                session_id,
+                stage,
+                progress,
+                detail=None,
+                *,
+                batch_index=None,
+                total_batches=None,
+            ) -> None:
+                return None
+
+        clean_tex = _valid_tex(synthetic_lecture.course_metadata)
+        orchestrator = PipelineOrchestrator(
+            llm_client=FakeLlmClient(default_response=clean_tex),
+            critic_llm_client=FakeLlmClient(
+                default_response=CritiqueReport(accepted=True, summary="OK", issues=[])
+            ),
+            tex_compiler=FakeTexCompiler(),
+            event_observer=VerifyingObserver(),
+        )
+
+        dispatched = await orchestrator.dispatch_from_lecture(synthetic_lecture)
+        completed = await orchestrator.wait_for_session(dispatched.session_id)
+
+        assert completed.status == SessionStatus.COMPLETED
+        assert observed_persisted_pdfs == [MINIMAL_VALID_PDF_BYTES]

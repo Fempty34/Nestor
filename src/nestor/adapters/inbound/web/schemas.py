@@ -89,7 +89,7 @@ class SessionStatusEvent(BaseModel):
             hitl_reason=session.hitl_reason,
             pending_nodes=list(session.pending_nodes),
             error_message=session.error_message,
-            has_pdf=session.pdf_bytes is not None,
+            has_pdf=bool(session.pdf_bytes),
             execution_trace=list(session.execution_trace),
             timestamp=latest.timestamp if latest is not None else session.updated_at,
         )
@@ -340,7 +340,7 @@ class SessionDetailResponse(BaseModel):
             execution_trace=list(session.execution_trace),
             human_notes=inspection.human_notes,
             human_overrides=list(inspection.human_overrides),
-            has_pdf=session.pdf_bytes is not None,
+            has_pdf=bool(session.pdf_bytes),
             error_message=session.error_message,
             created_at=session.created_at,
             updated_at=session.updated_at,
