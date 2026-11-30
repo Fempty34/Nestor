@@ -107,6 +107,15 @@ class OpenRouterClient:
                     metadata={"finish_reason": finish_reason},
                 )
 
+        if not content and finish_reason == "length":
+            msg = (
+                f"OpenRouter model '{target_model}' returned an empty completion with "
+                "finish_reason='length'. The model likely exhausted its token budget on "
+                "internal reasoning tokens (chain-of-thought). "
+                "Use a non-reasoning model or increase max_tokens."
+            )
+            raise LlmProviderError(msg)
+
         return LlmResponse[str](
             content=content,
             parsed=None,
@@ -151,6 +160,15 @@ class OpenRouterClient:
             choice = response.choices[0]
             raw_text = choice.message.content or ""
             finish_reason = choice.finish_reason or "stop"
+
+            if not raw_text and finish_reason == "length":
+                msg = (
+                    f"OpenRouter model '{target_model}' returned an empty structured completion "
+                    "with finish_reason='length'. The model likely exhausted its token budget on "
+                    "internal reasoning tokens (chain-of-thought). "
+                    "Use a non-reasoning model or increase max_tokens."
+                )
+                raise LlmProviderError(msg)
 
             parsed: T
             if hasattr(choice.message, "parsed") and isinstance(
