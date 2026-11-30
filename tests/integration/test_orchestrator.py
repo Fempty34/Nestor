@@ -36,6 +36,7 @@ from nestor.pipeline.orchestrator import HitlPolicy, PipelineOrchestrator
 from nestor.pipeline.preprocessing import LecturePreprocessor
 from nestor.pipeline.session import (
     InvalidStateTransitionError,
+    SessionNotFoundError,
     SessionStatus,
 )
 from nestor.ports.audio import AudioExecutionError
@@ -736,3 +737,95 @@ class TestConcurrencyCancellationAndShutdown:
         s2_after = await orchestrator.get_session(s2.session_id)
         assert s2_after.status == SessionStatus.FAILED
         assert orchestrator.active_task_count == 0
+
+    @pytest.mark.asyncio
+    async def test_delete_completed_session_and_upload_cleanup(
+        self,
+        tmp_path: Path,
+        lecture_video_file: Path,
+        sample_course_metadata: CourseMetadata,
+    ) -> None:
+        """delete_session removes session, cleans managed uploads, and preserves external files."""
+        upload_dir = tmp_path / "uploads"
+        session_dir = upload_dir / "managed-session_abc123"
+        session_dir.mkdir(parents=True)
+        managed_video = session_dir / "lecture.mp4"
+        managed_video.write_bytes(b"managed-video-bytes")
+
+        clean_tex = _valid_tex(sample_course_metadata)
+        approved_report = CritiqueReport(accepted=True, summary="Verified", issues=[])
+        orchestrator = PipelineOrchestrator(
+            preprocessor=_make_preprocessor(),
+            llm_client=FakeLlmClient(responses=[clean_tex, clean_tex]),
+            critic_llm_client=FakeLlmClient(responses=[approved_report, approved_report]),
+            tex_compiler=FakeTexCompiler(),
+        )
+
+        # Managed upload inside upload_dir is removed upon deletion.
+        managed = await orchestrator.execute(
+            managed_video,
+            course_metadata=sample_course_metadata,
+            session_id="managed-session",
+        )
+        assert managed.status == SessionStatus.COMPLETED
+        await orchestrator.delete_session(managed.session_id, upload_dir=upload_dir)
+
+        assert not managed_video.exists()
+        assert not session_dir.exists()
+        with pytest.raises(SessionNotFoundError):
+            await orchestrator.get_session(managed.session_id)
+
+        # External file outside upload_dir is preserved upon deletion.
+        external = await orchestrator.execute(
+            lecture_video_file,
+            course_metadata=sample_course_metadata,
+            session_id="external-session",
+        )
+        assert external.status == SessionStatus.COMPLETED
+        await orchestrator.delete_session(external.session_id, upload_dir=upload_dir)
+        assert lecture_video_file.exists()
+
+        with pytest.raises(SessionNotFoundError):
+            await orchestrator.delete_session("does-not-exist", upload_dir=upload_dir)
+
+    @pytest.mark.asyncio
+    async def test_delete_active_session_cancels_task_without_race(
+        self,
+        tmp_path: Path,
+        sample_course_metadata: CourseMetadata,
+    ) -> None:
+        """delete_session cancels and awaits an active task before deleting from store."""
+        started_event = asyncio.Event()
+        never_finish = asyncio.Event()
+
+        class BlockingAudioProcessor(FakeAudioProcessor):
+            async def process_lecture_audio(self, video_path, output_dir, **kwargs):  # type: ignore[override]
+                started_event.set()
+                await never_finish.wait()
+                return await super().process_lecture_audio(video_path, output_dir, **kwargs)
+
+        upload_dir = tmp_path / "uploads"
+        session_dir = upload_dir / "active-session_123456"
+        session_dir.mkdir(parents=True)
+        video_file = session_dir / "lecture.mp4"
+        video_file.write_bytes(b"active-video")
+
+        orchestrator = PipelineOrchestrator(
+            preprocessor=_make_preprocessor(audio_processor=BlockingAudioProcessor()),
+        )
+
+        session = await orchestrator.dispatch(
+            video_file,
+            course_metadata=sample_course_metadata,
+            session_id="active-session",
+        )
+        await started_event.wait()
+        assert orchestrator.active_task_count == 1
+
+        await orchestrator.delete_session(session.session_id, upload_dir=upload_dir)
+
+        assert orchestrator.active_task_count == 0
+        assert not video_file.exists()
+        assert not session_dir.exists()
+        with pytest.raises(SessionNotFoundError):
+            await orchestrator.get_session(session.session_id)

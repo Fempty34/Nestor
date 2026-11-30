@@ -818,6 +818,39 @@ class PipelineOrchestrator:
             error_message=reason,
         )
 
+    async def delete_session(
+        self,
+        session_id: str,
+        *,
+        upload_dir: Path | None = None,
+    ) -> None:
+        """Cancel any active task, delete session state, and remove managed upload files."""
+        session = await self.session_manager.get_session(session_id)
+
+        task = self._tasks.get(session_id)
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
+        self._tasks.pop(session_id, None)
+        self._policies.pop(session_id, None)
+        self._session_runtime_configs.pop(session_id, None)
+
+        await self.session_manager.delete_session(session_id)
+
+        if upload_dir is not None and session.video_path is not None:
+            resolved_upload_dir = upload_dir.resolve()
+            resolved_video_path = session.video_path.resolve()
+            if resolved_video_path.is_relative_to(resolved_upload_dir):
+                resolved_video_path.unlink(missing_ok=True)
+                parent_dir = resolved_video_path.parent
+                if parent_dir != resolved_upload_dir and parent_dir.is_relative_to(
+                    resolved_upload_dir
+                ):
+                    with contextlib.suppress(OSError):
+                        parent_dir.rmdir()
+
     async def shutdown(
         self,
         *,
