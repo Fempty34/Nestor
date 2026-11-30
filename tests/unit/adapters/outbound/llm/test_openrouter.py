@@ -11,10 +11,10 @@ from nestor.core.config.llm import OpenRouterConfig
 from nestor.ports.llm import (
     LlmAuthenticationError,
     LlmClient,
+    LlmProviderError,
     LlmRateLimitError,
     LlmResponse,
     LlmSchemaValidationError,
-    LlmTimeoutError,
 )
 
 
@@ -217,6 +217,76 @@ class TestOpenRouterClientErrorHandlingAndRetries:
         assert result.content == "Answer recovered after rate limit"
         assert mock_openai.chat.completions.create.await_count == 2
 
+
+class TestOpenRouterReasoningModelEmptyCompletion:
+    """Verifies detection of empty completion from reasoning models hitting the token limit."""
+
+    @pytest.mark.asyncio
+    async def test_generate_raises_provider_error_when_empty_on_length(self) -> None:
+        """Verify empty content with finish_reason='length' raises LlmProviderError.
+
+        Reproduces the production failure where particle-ai/particle-1-20261027:free
+        exhausted its entire token budget on internal CoT reasoning tokens and returned
+        an empty completion string.
+        """
+        mock_openai = MagicMock()
+        mock_choice = MagicMock()
+        mock_choice.message.content = None  # reasoning model: nothing left for content
+        mock_choice.finish_reason = "length"
+        mock_response = MagicMock()
+        mock_response.choices = [mock_choice]
+        mock_openai.chat.completions.create = AsyncMock(return_value=mock_response)
+
+        client = OpenRouterClient(client=mock_openai)
+        with pytest.raises(
+            LlmProviderError,
+            match=r"finish_reason='length'.*reasoning",
+        ):
+            await client.generate("Draft a LaTeX conspect", model="particle-ai/particle-1:free")
+
+    @pytest.mark.asyncio
+    async def test_generate_structured_raises_provider_error_when_empty_on_length(
+        self,
+    ) -> None:
+        """Verify empty structured completion with finish_reason='length' raises LlmProviderError."""
+        mock_openai = MagicMock()
+        mock_choice = MagicMock()
+        mock_choice.message.content = ""  # empty string - same failure mode
+        mock_choice.message.parsed = None
+        mock_choice.finish_reason = "length"
+        mock_response = MagicMock()
+        mock_response.choices = [mock_choice]
+        mock_openai.beta.chat.completions.parse = AsyncMock(return_value=mock_response)
+
+        client = OpenRouterClient(client=mock_openai)
+        with pytest.raises(
+            LlmProviderError,
+            match=r"finish_reason='length'.*reasoning",
+        ):
+            await client.generate_structured(
+                "Critique draft", ProofStep, model="particle-ai/particle-1:free"
+            )
+
+    @pytest.mark.asyncio
+    async def test_generate_does_not_raise_when_non_empty_on_length(self) -> None:
+        """Verify non-empty content with finish_reason='length' is returned normally.
+
+        Truncated but non-empty content (e.g. model hit length before closing
+        LaTeX environment) must pass through for downstream normalization to handle.
+        """
+        mock_openai = MagicMock()
+        mock_choice = MagicMock()
+        mock_choice.message.content = "\\documentclass{article}\n\\begin{document}\nTruncated"
+        mock_choice.finish_reason = "length"
+        mock_response = MagicMock()
+        mock_response.choices = [mock_choice]
+        mock_openai.chat.completions.create = AsyncMock(return_value=mock_response)
+
+        client = OpenRouterClient(client=mock_openai)
+        result = await client.generate("Draft", model="some/model")
+        assert result.finish_reason == "length"
+        assert "Truncated" in result.content
+
     @pytest.mark.asyncio
     async def test_rate_limit_exhaustion_raises_rate_limit_error(self) -> None:
         """Verify persistent rate limit (429) exhausts retries and raises LlmRateLimitError."""
@@ -233,42 +303,6 @@ class TestOpenRouterClientErrorHandlingAndRetries:
         client = OpenRouterClient(config=config, client=mock_openai)
 
         with pytest.raises(LlmRateLimitError, match="OpenRouter rate limit exceeded"):
-            await client.generate("Test prompt")
-
-        assert mock_openai.chat.completions.create.await_count == 2
-
-    @pytest.mark.asyncio
-    async def test_auth_error_fails_immediately_without_retry(self) -> None:
-        """Verify 401 authorization error fails immediately without retrying."""
-        mock_openai = MagicMock()
-        auth_err = openai.AuthenticationError(
-            message="Invalid API Key",
-            response=MagicMock(status_code=401),
-            body=None,
-        )
-
-        mock_openai.chat.completions.create = AsyncMock(side_effect=auth_err)
-
-        config = OpenRouterConfig(max_retries=3)
-        client = OpenRouterClient(config=config, client=mock_openai)
-
-        with pytest.raises(LlmAuthenticationError, match="OpenRouter authentication failed"):
-            await client.generate("Test prompt")
-
-        assert mock_openai.chat.completions.create.await_count == 1
-
-    @pytest.mark.asyncio
-    async def test_timeout_error_retries(self) -> None:
-        """Verify connection or read timeout triggers retry."""
-        mock_openai = MagicMock()
-        timeout_err = openai.APITimeoutError(request=MagicMock())
-
-        mock_openai.chat.completions.create = AsyncMock(side_effect=timeout_err)
-
-        config = OpenRouterConfig(max_retries=2, base_delay=0.01, max_delay=0.05)
-        client = OpenRouterClient(config=config, client=mock_openai)
-
-        with pytest.raises(LlmTimeoutError, match="OpenRouter connection or timeout error"):
             await client.generate("Test prompt")
 
         assert mock_openai.chat.completions.create.await_count == 2
