@@ -220,8 +220,7 @@ def _format_prior_critiques_section(prior_critiques: Sequence[CritiqueReport]) -
         for issue in report.issues:
             loc = f"Line {issue.line}" if issue.line is not None else "General"
             lines.append(
-                f"  - [{issue.severity.value.upper()}] ({issue.category}, {loc}) "
-                f"{issue.description}"
+                f"  - [{str(issue.severity).upper()}] ({issue.category}, {loc}) {issue.description}"
             )
     return "\n".join(lines)
 
@@ -257,7 +256,7 @@ def _format_critique_section(
                 else:
                     context_parts.append(f"Line {issue.line}")
             entry = (
-                f"{idx}. [{issue.severity.value.upper()}] ({', '.join(context_parts)}) "
+                f"{idx}. [{str(issue.severity).upper()}] ({', '.join(context_parts)}) "
                 f"{issue.description}"
             )
             if issue.excerpt:

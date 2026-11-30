@@ -104,7 +104,7 @@ class SessionModel(Base):
         """Synchronize all persistent columns from an immutable ``TaskSession``."""
         self.thread_id = session.thread_id
         self.course_id = session.course_metadata.course_id if session.course_metadata else None
-        self.status = session.status.value
+        self.status = str(session.status)
         self.video_path = str(session.video_path) if session.video_path is not None else None
         self.course_metadata = (
             session.course_metadata.model_dump(mode="json")
@@ -122,7 +122,7 @@ class SessionModel(Base):
             else None
         )
         self.conspect_status = (
-            session.conspect_status.value if session.conspect_status is not None else None
+            str(session.conspect_status) if session.conspect_status is not None else None
         )
         self.draft_tex = session.draft_tex
         self.pdf_bytes = session.pdf_bytes

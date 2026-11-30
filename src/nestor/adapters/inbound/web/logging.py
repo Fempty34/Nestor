@@ -251,7 +251,7 @@ class JsonLogFormatter(logging.Formatter):
 
 def set_nestor_log_level(level: str | LogLevel) -> str:
     """Dynamically update the ``nestor`` logger and web handler level without recreating handlers."""
-    resolved = level.value if isinstance(level, LogLevel) else str(level).strip().upper()
+    resolved = str(level).strip().upper()
     logger = logging.getLogger("nestor")
     logger.setLevel(resolved)
     for handler in logger.handlers:
@@ -285,7 +285,7 @@ def configure_logging(
     repeated calls to ``create_app()`` (e.g. across tests) do not duplicate logs.
     """
     active_level = (
-        runtime_config.log_level if runtime_config is not None else settings.log_level.value
+        runtime_config.log_level if runtime_config is not None else str(settings.log_level)
     )
     logger = logging.getLogger("nestor")
     logger.setLevel(active_level)

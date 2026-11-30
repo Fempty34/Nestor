@@ -29,7 +29,7 @@ async def health_check(request: Request) -> HealthResponse:
         status=HealthStatus.OK,
         service=settings.app_name,
         version=settings.app_version,
-        environment=settings.environment.value,
+        environment=str(settings.environment),
         timestamp=datetime.now(UTC),
         request_id=request_id,
     )

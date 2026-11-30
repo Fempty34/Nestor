@@ -76,9 +76,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         "Starting %s v%s (env=%s, mode=%s, log_format=%s, persistence=%s)",
         settings.app_name,
         settings.app_version,
-        settings.environment.value,
-        settings.pipeline_mode.value,
-        settings.log_format.value,
+        str(settings.environment),
+        str(settings.pipeline_mode),
+        str(settings.log_format),
         "postgresql" if settings.database_url else "in-memory",
     )
 
@@ -152,8 +152,8 @@ def create_app(
     )
 
     runtime_defaults = RuntimeConfig.from_env(
-        pipeline_mode=resolved_settings.pipeline_mode.value,
-        log_level=resolved_settings.log_level.value,
+        pipeline_mode=str(resolved_settings.pipeline_mode),
+        log_level=str(resolved_settings.log_level),
         hitl_pause_after_preprocessing=resolved_settings.hitl_pause_after_preprocessing,
         hitl_pause_before_compile_on_ambiguous_math=(
             resolved_settings.hitl_pause_before_compile_on_ambiguous_math

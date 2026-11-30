@@ -294,7 +294,7 @@ async def replace_session_video(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=(
-                f"Session '{session_id}' is in '{existing.status.value}' state; "
+                f"Session '{session_id}' is in '{existing.status!s}' state; "
                 "only failed sessions can replace source videos."
             ),
         )

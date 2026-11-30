@@ -90,6 +90,7 @@ export function HitlReviewWorkspace({ lectureId }: { lectureId: string }) {
   const [savingDraft, setSavingDraft] = useState(false)
   const [downloadingPdf, setDownloadingPdf] = useState(false)
   const [mockPdfUrl, setMockPdfUrl] = useState<string | null>(null)
+  const [pdfLoadError, setPdfLoadError] = useState(false)
 
   const syncedDraftRef = useRef<string>('')
   const editedTexRef = useRef<string>('')
@@ -347,8 +348,12 @@ export function HitlReviewWorkspace({ lectureId }: { lectureId: string }) {
   }
 
   const resolvedPdfUrl = USE_MOCK_DATA ? mockPdfUrl : lecture?.pdfUrl ?? null
+  useEffect(() => {
+    setPdfLoadError(false)
+  }, [resolvedPdfUrl, previewMode])
+
   const pendingFlagCount =
-    (lecture?.critique?.issues.length ?? 0) + (lecture?.ambiguousSections?.length ?? 0)
+    (lecture?.critique?.issues?.length ?? 0) + (lecture?.ambiguousSections?.length ?? 0)
 
   if (loading) {
     return (
@@ -405,7 +410,7 @@ export function HitlReviewWorkspace({ lectureId }: { lectureId: string }) {
                   {lecture.status !== 'hitl_pause' &&
                     lecture.status !== 'completed' &&
                     lecture.status !== 'failed' && <LoaderCircle className="size-3 animate-spin" />}
-                  {STATUS_LABELS[lecture.status]}
+                  {STATUS_LABELS[lecture.status] ?? lecture.status}
                 </Badge>
                 {pendingFlagCount > 0 && (
                   <Badge variant="outline" className="border-warning/30 bg-warning/10 text-warning text-[11px]">
@@ -638,12 +643,44 @@ export function HitlReviewWorkspace({ lectureId }: { lectureId: string }) {
             <div className="min-h-0 flex-1 overflow-y-auto bg-zinc-950/50">
               {previewMode === 'katex' ? (
                 <LatexLivePreview source={editedTex} />
-              ) : resolvedPdfUrl ? (
+              ) : resolvedPdfUrl && !pdfLoadError ? (
                 <iframe
                   title={`Compiled PDF for ${lecture.title}`}
                   src={resolvedPdfUrl}
+                  onError={() => setPdfLoadError(true)}
                   className="h-full w-full border-0 bg-zinc-900"
                 />
+              ) : resolvedPdfUrl && pdfLoadError ? (
+                <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center">
+                  <CircleAlert className="size-7 text-destructive" />
+                  <div>
+                    <p className="text-xs font-medium text-zinc-200">
+                      Unable to render PDF preview
+                    </p>
+                    <p className="mt-1 max-w-sm text-[11px] text-muted-foreground">
+                      The compiled PDF preview failed to load in this frame. You can retry, download the PDF directly, or switch to KaTeX Preview.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => setPdfLoadError(false)}
+                    >
+                      <RotateCcw className="size-3" />
+                      Retry PDF
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => setPreviewMode('katex')}
+                    >
+                      Switch to KaTeX Preview
+                    </Button>
+                  </div>
+                </div>
               ) : (
                 <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center">
                   <FileText className="size-7 text-muted-foreground" />
@@ -652,7 +689,13 @@ export function HitlReviewWorkspace({ lectureId }: { lectureId: string }) {
                       Compiled PDF is not available yet
                     </p>
                     <p className="mt-1 max-w-sm text-[11px] text-muted-foreground">
-                      This session paused before TeX compilation. Use KaTeX Preview to verify equations now, then click Approve &amp; Resume to compile the PDF.
+                      {lecture.status === 'failed'
+                        ? 'PDF compilation did not complete because this session failed. Inspect the diagnostics below or switch to KaTeX Preview.'
+                        : lecture.status === 'hitl_pause'
+                          ? 'This session paused before TeX compilation. Use KaTeX Preview to verify equations now, then click Approve & Resume to compile the PDF.'
+                          : lecture.status === 'completed'
+                            ? 'No compiled PDF artifact is attached to this session. Use KaTeX Preview to inspect the rendered LaTeX.'
+                            : 'Compilation has not completed yet. Use KaTeX Preview to inspect the current LaTeX draft.'}
                     </p>
                   </div>
                   <Button

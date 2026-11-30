@@ -100,7 +100,7 @@ class PostgresSessionManager:
         async with self._session_factory() as db:
             stmt = select(SessionModel).order_by(SessionModel.created_at.asc())
             if status is not None:
-                stmt = stmt.where(SessionModel.status == status.value)
+                stmt = stmt.where(SessionModel.status == str(status))
             result = await db.execute(stmt)
             return [row.to_task_session() for row in result.scalars().all()]
 

@@ -237,10 +237,10 @@ def _accumulate_error_counts(
     if compiler_errors:
         for err in compiler_errors:
             if isinstance(err, LatexError):
-                counter[err.kind.value] += 1
+                counter[str(err.kind)] += 1
             else:
                 validated = LatexError.model_validate(err)
-                counter[validated.kind.value] += 1
+                counter[str(validated.kind)] += 1
         return
 
     if status == SessionStatus.FAILED.value or (
@@ -277,14 +277,14 @@ class InMemoryAnalyticsRepository:
 
     async def get_status_counts(self) -> StatusCounts:
         sessions = await self._session_store.list_sessions()
-        counts = Counter(session.status.value for session in sessions)
+        counts = Counter(str(session.status) for session in sessions)
         return _compute_status_counts(counts)
 
     async def get_stage_duration_averages(self) -> StageDurationAverages:
         sessions = await self._session_store.list_sessions()
         samples = [
             _extract_session_stage_durations(
-                status=session.status.value,
+                status=str(session.status),
                 started_at=session.started_at,
                 completed_at=session.completed_at,
                 preprocessing_telemetry=session.preprocessing_telemetry,
@@ -303,7 +303,7 @@ class InMemoryAnalyticsRepository:
         for session in sessions:
             _accumulate_error_counts(
                 counter,
-                status=session.status.value,
+                status=str(session.status),
                 compiler_errors=session.compiler_errors,
                 error_message=session.error_message,
             )
@@ -320,11 +320,11 @@ class InMemoryAnalyticsRepository:
         courses = await self._course_repository.list_courses()
         course_names = {course.id: course.name for course in courses}
 
-        status_counts = _compute_status_counts(Counter(s.status.value for s in sessions))
+        status_counts = _compute_status_counts(Counter(str(s.status) for s in sessions))
         stage_durations = _compute_stage_duration_averages(
             [
                 _extract_session_stage_durations(
-                    status=session.status.value,
+                    status=str(session.status),
                     started_at=session.started_at,
                     completed_at=session.completed_at,
                     preprocessing_telemetry=session.preprocessing_telemetry,
@@ -341,7 +341,7 @@ class InMemoryAnalyticsRepository:
         for session in sessions:
             _accumulate_error_counts(
                 error_counter,
-                status=session.status.value,
+                status=str(session.status),
                 compiler_errors=session.compiler_errors,
                 error_message=session.error_message,
             )

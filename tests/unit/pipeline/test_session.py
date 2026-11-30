@@ -210,3 +210,69 @@ class TestSessionManager:
         assert len(results) == 20
         assert all(session.status == SessionStatus.COMPLETED for session in results)
         assert len(await manager.list_sessions(status=SessionStatus.COMPLETED)) == 20
+
+
+class TestStringifiedEnumRegression:
+    """Regression tests ensuring stringified StrEnum fields never raise AttributeError."""
+
+    def test_invalid_state_transition_error_accepts_stringified_statuses(self) -> None:
+        """Formatting InvalidStateTransitionError works when statuses are plain strings."""
+        err = InvalidStateTransitionError(
+            session_id="sess-str-enum",
+            from_status="preprocessing",  # type: ignore[arg-type]
+            to_status="completed",  # type: ignore[arg-type]
+        )
+        assert "preprocessing -> completed." in str(err)
+
+    def test_session_model_serialization_accepts_stringified_enum_fields(self) -> None:
+        """SessionModel.from_task_session handles deserialized stringified enum fields."""
+        from datetime import UTC, datetime
+
+        from nestor.adapters.outbound.storage.models import SessionModel
+        from nestor.pipeline.session import TaskSession
+
+        now = datetime.now(UTC)
+        session = TaskSession(
+            session_id="sess-str-fields",
+            thread_id="thread-str-fields",
+            created_at=now,
+            updated_at=now,
+        ).model_copy(
+            update={
+                "status": "preprocessing",
+                "conspect_status": "drafting",
+            }
+        )
+
+        row = SessionModel.from_task_session(session)
+        assert row.status == "preprocessing"
+        assert row.conspect_status == "drafting"
+
+    def test_conspect_node_formatters_accept_stringified_enum_fields(self) -> None:
+        """Critic, drafting, and patcher formatters handle stringified severity/kind fields."""
+        from nestor.pipeline.conspect.nodes.critic import _format_prior_critiques
+        from nestor.pipeline.conspect.nodes.drafting import _format_critique_section
+        from nestor.pipeline.conspect.nodes.patcher import format_compiler_diagnostics
+        from nestor.pipeline.conspect.state import CritiqueIssue, CritiqueReport
+        from nestor.ports.compiler import LatexError
+
+        issue = CritiqueIssue.model_construct(
+            category="math",
+            severity="error",  # type: ignore[arg-type]
+            description="Missing closing brace",
+            line=12,
+        )
+        report = CritiqueReport.model_construct(
+            accepted=False,
+            summary="Needs fix",
+            issues=[issue],
+        )
+        err = LatexError.model_construct(
+            kind="syntax",  # type: ignore[arg-type]
+            message="Undefined control sequence",
+            line=12,
+        )
+
+        assert "[ERROR]" in _format_prior_critiques([report])
+        assert "[ERROR]" in _format_critique_section(report, "draft")
+        assert "[syntax]" in format_compiler_diagnostics([err], "")
