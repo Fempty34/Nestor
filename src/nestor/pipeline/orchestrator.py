@@ -692,7 +692,7 @@ class PipelineOrchestrator:
             )
 
         # Case 4: Approved existing compiled output as-is.
-        if session.pdf_bytes is not None:
+        if session.pdf_bytes:
             return await self._transition(
                 session_id,
                 SessionStatus.COMPLETED,
@@ -1112,12 +1112,13 @@ class PipelineOrchestrator:
 
         conspect_status = artifacts["conspect_status"]
         pdf_bytes = artifacts["pdf_bytes"]
-        if conspect_status == ConspectStatus.FAILED or pdf_bytes is None:
+        if conspect_status == ConspectStatus.FAILED or not pdf_bytes:
             err_msg = (
                 artifacts["error_message"]
                 or "Conspect generation failed without producing a PDF artifact."
             )
             artifacts["error_message"] = err_msg
+            artifacts["pdf_bytes"] = None
             return await self._transition(
                 session_id,
                 SessionStatus.FAILED,
@@ -1186,13 +1187,14 @@ class PipelineOrchestrator:
         )
 
         updated_trace = [*existing_trace, "hitl_compile"]
-        if compile_update["status"] == ConspectStatus.COMPLETED:
+        compiled_pdf = compile_update.get("pdf_bytes")
+        if compile_update["status"] == ConspectStatus.COMPLETED and compiled_pdf:
             return await self._transition(
                 session_id,
                 SessionStatus.COMPLETED,
                 reason="Human-edited LaTeX compiled successfully",
                 draft_tex=draft_tex,
-                pdf_bytes=compile_update["pdf_bytes"],
+                pdf_bytes=compiled_pdf,
                 compiler_errors=[],
                 conspect_status=ConspectStatus.COMPLETED,
                 execution_trace=updated_trace,
@@ -1247,6 +1249,25 @@ class PipelineOrchestrator:
         hitl_reason: str | None = _UNSET,
         error_message: str | None = _UNSET,
     ) -> TaskSession:
+        if to_status == SessionStatus.COMPLETED:
+            effective_pdf = pdf_bytes
+            if effective_pdf is _UNSET:
+                current = await self.session_manager.get_session(session_id)
+                effective_pdf = current.pdf_bytes
+            if not effective_pdf:
+                logger.error(
+                    "Refusing COMPLETED transition for session '%s': missing or empty pdf_bytes.",
+                    session_id,
+                )
+                to_status = SessionStatus.FAILED
+                reason = reason or "Missing compiled PDF artifact"
+                conspect_status = ConspectStatus.FAILED
+                pdf_bytes = None
+                if error_message is _UNSET or not error_message:
+                    error_message = (
+                        "Cannot complete session without a non-empty compiled PDF artifact."
+                    )
+
         updated = await self.session_manager.transition(
             session_id,
             to_status,

@@ -205,7 +205,7 @@ async def download_session_pdf(
             detail=str(exc),
         ) from exc
 
-    if session.pdf_bytes is None:
+    if not session.pdf_bytes:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Compiled PDF is not available for session '{session_id}'.",

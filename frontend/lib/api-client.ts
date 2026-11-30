@@ -114,7 +114,7 @@ export function resolveLectureStatus(
         case 'patching':
           return 'patching'
         case 'completed':
-          return 'completed'
+          return 'compiling'
         case 'failed':
           return 'failed'
         default:
@@ -299,8 +299,8 @@ export function computeLectureProgress(status: LectureStatus, steps: PipelineSte
 }
 
 function buildPdfUrl(sessionId: string, hasPdf: boolean, explicitPdfUrl?: string | null): string | null {
-  if (explicitPdfUrl) return explicitPdfUrl
   if (!hasPdf) return null
+  if (explicitPdfUrl) return explicitPdfUrl
   return `${API_BASE_URL}/sessions/${encodeURIComponent(sessionId)}/pdf`
 }
 
@@ -465,6 +465,7 @@ export function applyStreamEvent(lecture: LectureJob, event: StreamEventDto): Le
     })
     const progress = computeLectureProgress(status, steps)
 
+    const hasPdf = Boolean(event.has_pdf)
     const hasErrors = status === 'failed'
     const shouldClearCompilerErrors =
       status === 'completed' || status === 'preprocessing' || status === 'pending'
@@ -476,16 +477,17 @@ export function applyStreamEvent(lecture: LectureJob, event: StreamEventDto): Le
       isInterrupted: status === 'hitl_pause',
       pendingNodes: event.pending_nodes,
       hitlReason: event.hitl_reason ?? (status === 'hitl_pause' ? lecture.hitlReason : null),
-      hasPdf: event.has_pdf,
+      hasPdf,
       executionTrace: event.execution_trace,
       compilerErrors: shouldClearCompilerErrors ? [] : lecture.compilerErrors,
       progress,
       steps,
       updatedAt: event.timestamp,
+      completedAt: status === 'completed' ? (lecture.completedAt ?? event.timestamp) : lecture.completedAt,
       error: hasErrors
         ? event.error_message ?? lecture.error
         : event.error_message ?? undefined,
-      pdfUrl: buildPdfUrl(lecture.id, event.has_pdf, status === 'completed' ? lecture.pdfUrl : null),
+      pdfUrl: buildPdfUrl(lecture.id, hasPdf, status === 'completed' && hasPdf ? lecture.pdfUrl : null),
       activityLog: appendActivityLog(lecture.activityLog, entry),
     }
   }

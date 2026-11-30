@@ -462,3 +462,60 @@ class TestUploadPdfRetryAndCoursesEndpoints:
             assert app.state.orchestrator.active_task_count == 0
             assert active_id not in app.state.broadcaster._history
             assert list(app.state.upload_dir.rglob("*.mp4")) == []
+
+    def test_completed_session_pdf_endpoint_returns_200_application_pdf(self) -> None:
+        """Regression test: completed session exposes has_pdf=True and HTTP 200 PDF bytes."""
+        settings = WebServerSettings(
+            _env_file=None,  # type: ignore[call-arg]
+            environment=Environment.TEST,
+            pipeline_mode="demo",
+            demo_stage_delay_seconds=0.0,
+            use_real_tectonic=False,
+        )
+        app = create_app(settings=settings)
+
+        with TestClient(app) as client:
+            portal = client.portal
+            assert portal is not None
+
+            upload_resp = client.post(
+                "/api/v1/sessions",
+                data={"course_id": "math-analysis", "title": "Completed PDF Regression"},
+                files={"file": ("regression.mp4", b"fake-video-bytes", "video/mp4")},
+            )
+            assert upload_resp.status_code == 201
+            session_id = upload_resp.json()["session_id"]
+
+            completed_session = portal.call(
+                lambda: app.state.orchestrator.wait_for_session(session_id)
+            )
+            assert completed_session.status.value == "completed"
+            assert completed_session.pdf_bytes is not None
+            assert len(completed_session.pdf_bytes) > 0
+
+            detail_resp = client.get(f"/api/v1/sessions/{session_id}")
+            assert detail_resp.status_code == 200
+            detail = detail_resp.json()
+            assert detail["status"] == "completed"
+            assert detail["has_pdf"] is True
+
+            with client.websocket_connect(f"/ws/sessions/{session_id}") as ws:
+                events = [ws.receive_json()]
+                for _ in range(50):
+                    last = events[-1]
+                    if last.get("type") == "session_status" and last.get("status") == "completed":
+                        break
+                    events.append(ws.receive_json())
+                completed_events = [
+                    ev
+                    for ev in events
+                    if ev.get("type") == "session_status" and ev.get("status") == "completed"
+                ]
+                assert completed_events
+                assert completed_events[-1]["has_pdf"] is True
+
+            pdf_resp = client.get(f"/api/v1/sessions/{session_id}/pdf")
+            assert pdf_resp.status_code == 200
+            assert pdf_resp.headers["content-type"].startswith("application/pdf")
+            assert len(pdf_resp.content) > 0
+            assert pdf_resp.content.startswith(b"%PDF-")
