@@ -91,15 +91,20 @@ class TestPreambleAndPrompts:
 
         assert r"\documentclass[11pt,a4paper]{article}" in preamble
         assert r"\usepackage{amsmath,amssymb,amsthm,mathtools}" in preamble
+        assert r"\usepackage{enumitem}" in preamble
         assert r"\usepackage{fontspec}" in preamble
         assert r"\usepackage{polyglossia}" in preamble
         assert r"\setdefaultlanguage{russian}" in preamble
         assert r"\setotherlanguage{english}" in preamble
+        assert r"\IfFontExistsTF{CMU Serif}" in preamble
         assert r"\setmainfont{CMU Serif}" in preamble
         assert "inputenc" not in preamble
         assert "fontenc" not in preamble
+        assert r"\numberwithin{equation}{section}" in preamble
         assert r"\newtheorem{theorem}{Теорема}[section]" in preamble
-        assert r"\newtheorem{definition}[theorem]{Определение}" in preamble
+        assert r"\newtheorem{definition}{Определение}[section]" in preamble
+        assert r"\newtheorem*{example}{Пример}" in preamble
+        assert r"\newtheorem*{remark}{Замечание}" in preamble
         assert r"\author{Prof. Petrov}" in preamble
         assert r"\date{2026-09-01}" in preamble
 
@@ -117,8 +122,12 @@ class TestPreambleAndPrompts:
         preamble = build_canonical_preamble(meta)
 
         assert r"\setdefaultlanguage{english}" in preamble
+        assert r"\usepackage{enumitem}" in preamble
+        assert r"\numberwithin{equation}{section}" in preamble
         assert r"\newtheorem{theorem}{Theorem}[section]" in preamble
-        assert r"\newtheorem{definition}[theorem]{Definition}" in preamble
+        assert r"\newtheorem{definition}{Definition}[section]" in preamble
+        assert r"\newtheorem*{example}{Example}" in preamble
+        assert r"\newtheorem*{remark}{Remark}" in preamble
         assert r"Algorithms \& Complexity --- Lecture 3: O\_notation \& 100\% Bounds" in preamble
         assert r"\author{Dr. A\_Smith}" in preamble
 
@@ -128,10 +137,17 @@ class TestPreambleAndPrompts:
 
         assert "Russian" in system_prompt
         assert r"\section" in system_prompt
+        assert r"\subsection" in system_prompt
+        assert r"\begin{definition}[Optional Title]" in system_prompt
+        assert r"\begin{enumerate}" in system_prompt
+        assert r"\begin{equation}" in system_prompt
+        assert r"\begin{cases}" in system_prompt
+        assert r"\[...\]" in system_prompt
         assert r"\begin{proof}" in system_prompt
         assert "definition" in system_prompt
         assert "theorem" in system_prompt
         assert "align" in system_prompt
+        assert "Задача Коши" in system_prompt
         assert "inputenc" in system_prompt
         assert "fontenc" in system_prompt
         assert "Do NOT emit legacy `pdflatex` encoding packages" in system_prompt

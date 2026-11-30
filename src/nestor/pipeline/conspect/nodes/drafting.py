@@ -94,9 +94,21 @@ def build_canonical_preamble(metadata: CourseMetadata) -> str:
             "\\usepackage{polyglossia}\n"
             "\\setdefaultlanguage{russian}\n"
             "\\setotherlanguage{english}\n"
-            "\\setmainfont{CMU Serif}\n"
-            "\\setsansfont{CMU Sans Serif}\n"
-            "\\setmonofont{CMU Typewriter Text}"
+            "\\IfFontExistsTF{CMU Serif}{%\n"
+            "    \\setmainfont{CMU Serif}%\n"
+            "    \\setsansfont{CMU Sans Serif}%\n"
+            "    \\setmonofont{CMU Typewriter Text}%\n"
+            "}{%\n"
+            "    \\IfFontExistsTF{Times New Roman}{%\n"
+            "        \\setmainfont{Times New Roman}%\n"
+            "        \\setsansfont{Arial}%\n"
+            "        \\setmonofont{Courier New}%\n"
+            "    }{%\n"
+            "        \\setmainfont{DejaVu Serif}%\n"
+            "        \\setsansfont{DejaVu Sans}%\n"
+            "        \\setmonofont{DejaVu Sans Mono}%\n"
+            "    }%\n"
+            "}"
         )
     else:
         language_setup = (
@@ -128,21 +140,23 @@ def build_canonical_preamble(metadata: CourseMetadata) -> str:
         "\\documentclass[11pt,a4paper]{article}\n\n"
         "% --- Core math & layout packages (Tectonic / XeTeX native UTF-8) ---\n"
         "\\usepackage{amsmath,amssymb,amsthm,mathtools}\n"
+        "\\usepackage{enumitem}\n"
         "\\usepackage{geometry}\n"
         "\\geometry{margin=2.5cm}\n"
         f"{language_setup}\n"
         "\\usepackage[hidelinks]{hyperref}\n\n"
-        "% --- Canonical academic theorem environments ---\n"
+        "% --- Section-scoped equation numbering and academic theorem environments ---\n"
+        "\\numberwithin{equation}{section}\n"
         "\\theoremstyle{plain}\n"
         f"\\newtheorem{{theorem}}{{{labels['theorem']}}}[section]\n"
         f"\\newtheorem{{lemma}}[theorem]{{{labels['lemma']}}}\n"
         f"\\newtheorem{{proposition}}[theorem]{{{labels['proposition']}}}\n"
         f"\\newtheorem{{corollary}}[theorem]{{{labels['corollary']}}}\n\n"
         "\\theoremstyle{definition}\n"
-        f"\\newtheorem{{definition}}[theorem]{{{labels['definition']}}}\n"
-        f"\\newtheorem{{example}}[theorem]{{{labels['example']}}}\n\n"
+        f"\\newtheorem{{definition}}{{{labels['definition']}}}[section]\n"
+        f"\\newtheorem*{{example}}{{{labels['example']}}}\n\n"
         "\\theoremstyle{remark}\n"
-        f"\\newtheorem{{remark}}[theorem]{{{labels['remark']}}}\n\n"
+        f"\\newtheorem*{{remark}}{{{labels['remark']}}}\n\n"
         "% --- Document metadata ---\n"
         f"\\title{{{full_title}}}\n"
         f"\\author{{{author}}}\n"
@@ -173,15 +187,16 @@ Your task is to transform time-coded lecture blocks (DTC: synchronized blackboar
 
 ### 2. Textbook Chapter Conventions
 - Write cohesive, rigorous academic prose rather than a raw transcript or bullet-point list of timestamps.
-- Group related blocks into logical `\\section{{...}}` and `\\subsection{{...}}` units with meaningful descriptive titles.
+- Enforce a structured hierarchy: organize topics into `\\section{{...}}` (e.g., rendering as `1 Введение`) and `\\subsection{{...}}` (e.g., rendering as `1.1 Определения`, `1.2 Примеры`). Let LaTeX number sections automatically; do NOT hardcode section numbers inside titles.
 - Open with a short introductory paragraph framing the lecture's motivation and main goals, and connect transitions smoothly between definitions, theorems, proofs, and examples.
 - Merge spoken clarifications (`Speech`) with blackboard derivations (`Board`) while stripping conversational fillers and keeping consistent mathematical notation throughout.
 
 ### 3. Theorem, Proof, and Math Environment Rules
-- Use ONLY the canonical `amsthm` environments declared in the preamble: `definition`, `theorem`, `lemma`, `proposition`, `corollary`, `example`, `remark`, and `proof`.
+- Use ONLY the canonical `amsthm` environments declared in the preamble: `definition`, `theorem`, `lemma`, `proposition`, `corollary`, `example` (unnumbered), `remark` (unnumbered), and `proof`.
+- Format key concepts as `\\begin{{definition}}[Optional Title] ... \\end{{definition}}`, and use `\\begin{{enumerate}}` with `\\item` for multi-condition definitions.
 - Assign optional titles when helpful (e.g. `\\begin{{theorem}}[Squeeze Theorem]`) and semantic labels (`\\label{{thm:...}}`, `\\label{{def:...}}`, `\\label{{eq:...}}`) for cross-references via `\\ref` or `\\eqref`.
 - Pair every proved statement with `\\begin{{proof}} ... \\end{{proof}}`, preserving all logical hypotheses and steps from the lecture.
-- Format inline mathematics with `$...$` and displayed mathematics with `\\[...\\]`, `equation`, `align`, `align*`, `gather`, or `cases` (using `cases` inside a math environment).
+- Format inline mathematics with `$...$`. Use `\\begin{{equation}} ... \\end{{equation}}` (numbered as `(1.1)`, `(1.2)`, etc. per section), combined with `\\begin{{cases}}...\\end{{cases}}` for key numbered systems and piecewise formulas. Use `\\[...\\]` for unnumbered intermediate derivations, and `align`, `align*`, or `gather` for multi-line equations.
 - Use standard LaTeX math commands (`\\lim`, `\\sin`, `\\cos`, `\\frac`, `\\dot`, `\\ddot`, `\\mathbb`, `\\lambda`, `\\mathrm`, `\\text`) instead of raw Unicode math glyphs.
 - Wrap EVERY mathematical variable, expression, subscript, superscript, and math macro in `$...$` or a display math environment.
 
@@ -191,6 +206,37 @@ Your task is to transform time-coded lecture blocks (DTC: synchronized blackboar
 - Do NOT invent custom theorem environments, non-standard macros, or inconsistent heading/theorem styles that diverge from the canonical preamble.
 - Do NOT wrap the response in Markdown code fences (such as ```latex or ```) and do NOT add commentary before `\\documentclass` or after `\\end{{document}}`.
 - Do NOT fabricate or hallucinate missing formulas, hypotheses, or proof steps not grounded in the DTC blocks. For blocks marked `[LOW CONFIDENCE]`, retain only verifiable statements and add a `% TODO: verify low-confidence block #<index>` comment where details are uncertain.
+
+### 5. Reference Formatting Example (Russian Academic Style)
+Follow this layout and environment structure when typesetting Russian lecture notes:
+\\section{{Введение}}
+\\subsection{{Определения}}
+\\begin{{definition}}[Задача Коши]
+Пусть задано обыкновенное дифференциальное уравнение первого порядка $y' = f(x, y)$. \\emph{{Задачей Коши}} называется задача нахождения решения $y(x)$, удовлетворяющего следующим условиям:
+\\begin{{enumerate}}
+    \\item функция $y(x)$ дифференцируема на некотором интервале $I \\ni x_0$;
+    \\item для всех $x \\in I$ выполняется система
+    \\begin{{equation}}\\label{{eq:cauchy-problem}}
+    \\begin{{cases}}
+        y'(x) = f(x, y(x)), \\\\
+        y(x_0) = y_0.
+    \\end{{cases}}
+    \\end{{equation}}
+\\end{{enumerate}}
+\\end{{definition}}
+
+\\begin{{remark}}
+Геометрически задача Коши~\\eqref{{eq:cauchy-problem}} означает поиск интегральной кривой, проходящей через заданную точку $(x_0, y_0)$.
+\\end{{remark}}
+
+\\subsection{{Примеры}}
+\\begin{{example}}
+Рассмотрим уравнение $y' = 2x$ при начальном условии $y(0) = 1$. Интегрируя, получаем
+\\[
+y(x) = \\int 2x\\,dx = x^2 + C, \\qquad 1 = 0^2 + C \\implies C = 1.
+\\]
+Таким образом, решением задачи Коши является функция $y(x) = x^2 + 1$.
+\\end{{example}}
 """
 
 
