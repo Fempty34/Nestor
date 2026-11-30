@@ -41,7 +41,7 @@ class TestHealthEndpoint:
         assert payload["service"] == "Nestor API"
         assert payload["version"] == nestor.__version__
         assert payload["environment"] == "test"
-        assert payload["compiler_mode"] == "stub"
+        assert payload["compiler_mode"] == "tectonic"
 
         parsed_ts = datetime.fromisoformat(payload["timestamp"])
         assert parsed_ts.tzinfo is not None

@@ -18,7 +18,9 @@ from nestor.adapters.outbound.compiler.tectonic import TectonicCompiler
 from nestor.adapters.outbound.ffmpeg.fake import FakeAudioProcessor
 from nestor.adapters.outbound.ffmpeg.fake_video import FakeVideoProcessor
 from nestor.adapters.outbound.llm.fake_multimodal import FakeMultimodalBatchExtractor
+from nestor.adapters.outbound.llm.openrouter import OpenRouterClient
 from nestor.core.config.compiler import TectonicConfig
+from nestor.core.config.llm import OpenRouterConfig
 from nestor.core.config.runtime import RuntimeConfigProvider
 from nestor.domain.contracts.dtc import (
     CourseMetadata,
@@ -407,6 +409,59 @@ def resolve_compiler_mode(orchestrator: PipelineOrchestrator) -> str:
     return "custom"
 
 
+class _LazyOpenRouterLlmClient:
+    """Deferred OpenRouterClient proxy allowing app startup before API key configuration."""
+
+    def __init__(self, config: OpenRouterConfig | None = None) -> None:
+        self._config = config
+        self._client: OpenRouterClient | None = None
+        self._cached_api_key: str | None = None
+
+    def _get_client(self) -> OpenRouterClient:
+        config = self._config or OpenRouterConfig()
+        current_key = config.raw_api_key
+        if self._client is None or current_key != self._cached_api_key:
+            self._client = OpenRouterClient(config=config)
+            self._cached_api_key = current_key
+        return self._client
+
+    async def generate(
+        self,
+        prompt: str,
+        *,
+        system_instruction: str | None = None,
+        model: str | None = None,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+    ) -> LlmResponse[str]:
+        return await self._get_client().generate(
+            prompt,
+            system_instruction=system_instruction,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+
+    async def generate_structured[T: BaseModel](
+        self,
+        prompt: str,
+        response_model: type[T],
+        *,
+        system_instruction: str | None = None,
+        model: str | None = None,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+    ) -> LlmResponse[T]:
+        return await self._get_client().generate_structured(
+            prompt,
+            response_model,
+            system_instruction=system_instruction,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+
+
 def build_orchestrator_for_settings(
     settings: WebServerSettings,
     broadcaster: EventBroadcaster,
@@ -418,8 +473,13 @@ def build_orchestrator_for_settings(
     """Construct the ``PipelineOrchestrator`` configured for production or offline demo mode."""
     policy = build_hitl_policy_from_settings(settings)
     if settings.pipeline_mode == PipelineMode.PRODUCTION:
+        production_llm = _LazyOpenRouterLlmClient()
         return PipelineOrchestrator(
             session_manager=session_manager,
+            llm_client=production_llm,
+            critic_llm_client=production_llm,
+            patcher_llm_client=production_llm,
+            tex_compiler=TectonicCompiler(config=TectonicConfig.from_env()),
             checkpointer=checkpointer,
             default_hitl_policy=policy,
             event_observer=broadcaster,
