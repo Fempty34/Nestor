@@ -380,3 +380,58 @@ async def submit_session_overrides(
         ) from exc
 
     return SessionDetailResponse.from_inspection(inspection)
+
+
+@router.post(
+    "/{session_id}/cancel",
+    response_model=SessionDetailResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Cancel an active or paused pipeline session",
+)
+async def cancel_session(
+    session_id: str,
+    orchestrator: Annotated[PipelineOrchestrator, Depends(get_orchestrator)],
+) -> SessionDetailResponse:
+    """Cancel an active, pending, or paused session and mark it failed."""
+    try:
+        updated = await orchestrator.cancel_session(
+            session_id,
+            reason="Session cancelled by user.",
+        )
+        inspection = await orchestrator.get_checkpoint_inspection(updated.session_id)
+    except SessionNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except InvalidStateTransitionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    return SessionDetailResponse.from_inspection(inspection)
+
+
+@router.delete(
+    "/{session_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete a session and its associated artifacts",
+)
+async def delete_session(
+    session_id: str,
+    orchestrator: Annotated[PipelineOrchestrator, Depends(get_orchestrator)],
+    broadcaster: Annotated[EventBroadcaster, Depends(get_broadcaster)],
+    upload_dir: Annotated[Path, Depends(get_upload_dir)],
+) -> Response:
+    """Cancel any active task, delete the session record, and clear event history."""
+    try:
+        await orchestrator.delete_session(session_id, upload_dir=upload_dir)
+    except SessionNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+    await broadcaster.clear_session(session_id)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

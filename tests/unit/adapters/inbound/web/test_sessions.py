@@ -405,3 +405,60 @@ class TestUploadPdfRetryAndCoursesEndpoints:
             replaced = portal.call(lambda: app.state.orchestrator.wait_for_session(session_id))
             assert replaced.status.value == "completed"
             assert replaced.pdf_bytes is not None
+
+    def test_cancel_and_delete_sessions_api(self) -> None:
+        """POST /cancel and DELETE /sessions/{id} handle active, terminal, and missing sessions."""
+        settings = WebServerSettings(
+            _env_file=None,  # type: ignore[call-arg]
+            environment=Environment.TEST,
+            pipeline_mode="demo",
+            demo_stage_delay_seconds=0.3,
+            use_real_tectonic=False,
+        )
+        app = create_app(settings=settings)
+
+        with TestClient(app) as client:
+            # Missing session returns 404 for both cancel and delete.
+            assert client.post("/api/v1/sessions/missing-id/cancel").status_code == 404
+            assert client.delete("/api/v1/sessions/missing-id").status_code == 404
+
+            # Create an active session and cancel it.
+            create_resp = client.post(
+                "/api/v1/sessions",
+                data={"course_id": "math-analysis", "title": "Active Lecture"},
+                files={"file": ("active.mp4", b"video-bytes", "video/mp4")},
+            )
+            assert create_resp.status_code == 201
+            session_id = create_resp.json()["session_id"]
+
+            cancel_resp = client.post(f"/api/v1/sessions/{session_id}/cancel")
+            assert cancel_resp.status_code == 200
+            assert cancel_resp.json()["status"] == "failed"
+
+            # Cancelling an already terminal session returns 409 Conflict.
+            second_cancel = client.post(f"/api/v1/sessions/{session_id}/cancel")
+            assert second_cancel.status_code == 409
+
+            # Deleting the failed session removes record, upload artifact, and broadcaster history.
+            assert session_id in app.state.broadcaster._history
+            delete_resp = client.delete(f"/api/v1/sessions/{session_id}")
+            assert delete_resp.status_code == 204
+            assert client.get(f"/api/v1/sessions/{session_id}").status_code == 404
+            assert session_id not in app.state.broadcaster._history
+            assert list(app.state.upload_dir.rglob("*.mp4")) == []
+
+            # Deleting an actively running session cancels task cleanly without race errors.
+            active_resp = client.post(
+                "/api/v1/sessions",
+                data={"course_id": "math-analysis", "title": "Running Delete"},
+                files={"file": ("running.mp4", b"video-bytes", "video/mp4")},
+            )
+            assert active_resp.status_code == 201
+            active_id = active_resp.json()["session_id"]
+
+            delete_active_resp = client.delete(f"/api/v1/sessions/{active_id}")
+            assert delete_active_resp.status_code == 204
+            assert client.get(f"/api/v1/sessions/{active_id}").status_code == 404
+            assert app.state.orchestrator.active_task_count == 0
+            assert active_id not in app.state.broadcaster._history
+            assert list(app.state.upload_dir.rglob("*.mp4")) == []
