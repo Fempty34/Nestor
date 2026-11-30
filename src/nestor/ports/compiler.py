@@ -65,6 +65,52 @@ class TexTimeoutError(TexCompilerError):
     """Raised when TeX compilation exceeds the configured execution deadline."""
 
 
+def build_minimal_valid_pdf(text: str = "Nestor Stub PDF") -> bytes:
+    """Build a structurally valid minimal PDF 1.4 document with a single page."""
+    sanitized = text.encode("latin-1", errors="replace").decode("latin-1")
+    escaped = sanitized.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    stream_bytes = f"BT\n/F1 14 Tf\n72 720 Td\n({escaped}) Tj\nET\n".encode("latin-1")
+    objects: list[bytes] = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        (
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
+        ),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        (
+            f"<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
+            + stream_bytes
+            + b"endstream"
+        ),
+    ]
+
+    parts: list[bytes] = [b"%PDF-1.4\n"]
+    offsets: list[int] = [0]
+    current_offset = len(parts[0])
+    for index, body in enumerate(objects, start=1):
+        offsets.append(current_offset)
+        obj_bytes = f"{index} 0 obj\n".encode("ascii") + body + b"\nendobj\n"
+        parts.append(obj_bytes)
+        current_offset += len(obj_bytes)
+
+    xref_offset = current_offset
+    xref_lines = [
+        f"xref\n0 {len(objects) + 1}\n".encode("ascii"),
+        b"0000000000 65535 f \n",
+    ]
+    for offset in offsets[1:]:
+        xref_lines.append(f"{offset:010d} 00000 n \n".encode("ascii"))
+
+    trailer = (
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n"
+    ).encode("ascii")
+    return b"".join([*parts, *xref_lines, trailer])
+
+
+MINIMAL_VALID_PDF_BYTES: bytes = build_minimal_valid_pdf()
+
+
 @runtime_checkable
 class TexCompiler(Protocol):
     """Abstract port for compiling LaTeX source code into PDF documents."""

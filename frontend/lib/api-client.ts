@@ -1587,6 +1587,12 @@ export async function downloadLecturePdf(lectureId: string): Promise<void> {
     )
   }
   if (!response.ok) throw new Error(await parseErrorDetail(response, 'Unable to download lecture PDF'))
+  const contentType = response.headers.get('content-type') ?? ''
+  if (!contentType.toLowerCase().includes('application/pdf')) {
+    throw new Error(
+      `Expected application/pdf response when downloading PDF, received '${contentType || 'unknown'}'.`,
+    )
+  }
   const blob = await response.blob()
   if (blob.size === 0) {
     throw new Error('Downloaded PDF artifact is empty.')

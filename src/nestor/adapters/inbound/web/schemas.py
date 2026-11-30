@@ -36,6 +36,7 @@ class HealthResponse(BaseModel):
     service: str
     version: str
     environment: str
+    compiler_mode: str = Field(default="stub")
     timestamp: datetime
     request_id: str | None = None
 

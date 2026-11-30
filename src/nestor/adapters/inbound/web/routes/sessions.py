@@ -210,6 +210,11 @@ async def download_session_pdf(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Compiled PDF is not available for session '{session_id}'.",
         )
+    if not session.pdf_bytes.startswith(b"%PDF-"):
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Stored PDF artifact for session '{session_id}' has an invalid PDF header.",
+        )
 
     raw_title = (
         session.course_metadata.lecture_title

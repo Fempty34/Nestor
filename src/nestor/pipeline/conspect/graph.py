@@ -25,7 +25,7 @@ from nestor.pipeline.conspect.state import (
     CritiqueReport,
     CritiqueSeverity,
 )
-from nestor.ports.compiler import CompilationResult, TexCompiler
+from nestor.ports.compiler import MINIMAL_VALID_PDF_BYTES, CompilationResult, TexCompiler
 from nestor.ports.llm import LlmClient
 
 NODE_DRAFTING = "drafting"
@@ -247,7 +247,7 @@ async def compile_tex_node(
         has_content = bool(draft_tex.strip())
         result = CompilationResult(
             success=has_content,
-            pdf_bytes=b"%PDF-1.4\n%%EOF" if has_content else None,
+            pdf_bytes=MINIMAL_VALID_PDF_BYTES if has_content else None,
             errors=[],
             log="Stub compilation succeeded." if has_content else "Empty TeX source.",
             output_filename=output_filename,

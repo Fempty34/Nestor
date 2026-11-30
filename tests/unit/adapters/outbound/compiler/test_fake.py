@@ -135,3 +135,24 @@ class TestFakeTexCompilerCompilation:
 
         res = await compiler.compile("second")
         assert res.success is True
+
+    def test_minimal_valid_pdf_bytes_has_required_pdf_structure(self) -> None:
+        """Verify MINIMAL_VALID_PDF_BYTES contains required PDF structural markers and valid xref."""
+        assert MINIMAL_VALID_PDF_BYTES.startswith(b"%PDF-")
+        for marker in (
+            b"/Catalog",
+            b"/Pages",
+            b"/Page",
+            b"stream",
+            b"xref",
+            b"startxref",
+            b"%%EOF",
+        ):
+            assert marker in MINIMAL_VALID_PDF_BYTES
+
+        xref_index = MINIMAL_VALID_PDF_BYTES.index(b"xref\n")
+        startxref_marker = b"startxref\n"
+        startxref_pos = MINIMAL_VALID_PDF_BYTES.index(startxref_marker) + len(startxref_marker)
+        end_pos = MINIMAL_VALID_PDF_BYTES.index(b"\n%%EOF", startxref_pos)
+        declared_xref_offset = int(MINIMAL_VALID_PDF_BYTES[startxref_pos:end_pos].decode("ascii"))
+        assert declared_xref_offset == xref_index
