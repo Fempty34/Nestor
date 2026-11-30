@@ -313,10 +313,12 @@ export function PipelineCard({ lecture, course, onRetry, onReplace, onDownload, 
                 <div className="min-w-0">
                   <p className="truncate text-xs font-medium">{step.label}</p>
                   <p className="truncate text-[11px] capitalize text-muted-foreground">
-                    {step.detail
+                    {step.status === 'processing'
                       ? step.detail
-                      : step.status === 'processing'
-                        ? `${step.progress}%`
+                        ? `${step.progress}% · ${step.detail}`
+                        : `${step.progress}%`
+                      : step.detail
+                        ? step.detail
                         : step.status === 'hitl_pause'
                           ? 'Paused'
                           : step.status}

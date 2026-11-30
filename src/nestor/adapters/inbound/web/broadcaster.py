@@ -13,6 +13,7 @@ from nestor.adapters.inbound.web.schemas import (
     CompilerLogEvent,
     DraftLatexSnapshotEvent,
     SessionStatusEvent,
+    StageProgressEvent,
     StreamEvent,
 )
 from nestor.pipeline.conspect.state import ConspectStatus, CritiqueReport
@@ -87,6 +88,27 @@ class EventBroadcaster:
         if events:
             await self.publish(session_id, *events)
 
+    async def on_stage_progress(
+        self,
+        session_id: str,
+        stage: str,
+        progress: int,
+        detail: str | None = None,
+        *,
+        batch_index: int | None = None,
+        total_batches: int | None = None,
+    ) -> None:
+        """Broadcast a granular intra-stage progress update to WebSocket subscribers."""
+        event = StageProgressEvent(
+            session_id=session_id,
+            stage=stage,
+            step_progress=max(0, min(100, progress)),
+            detail=detail,
+            batch_index=batch_index,
+            total_batches=total_batches,
+        )
+        await self.publish(session_id, event)
+
     def translate_node_update(
         self,
         *,
@@ -106,8 +128,27 @@ class EventBroadcaster:
         raw_trace = state_update.get("execution_trace")
         execution_trace = [str(item) for item in raw_trace] if isinstance(raw_trace, list) else []
         draft_attempts = _coerce_optional_int(state_update.get("draft_attempts"))
+        max_draft_attempts = _coerce_optional_int(state_update.get("max_draft_attempts"))
         patch_attempts = _coerce_optional_int(state_update.get("patch_attempts"))
+        max_patch_attempts = _coerce_optional_int(state_update.get("max_patch_attempts"))
         raw_error = state_update.get("error_message")
+
+        compiler_event = _extract_compiler_event(
+            session_id=session_id,
+            node_name=node_name,
+            state_update=state_update,
+            timestamp=now,
+        )
+        step_progress, progress_detail = _compute_node_step_progress(
+            node_name=node_name,
+            draft_attempts=draft_attempts,
+            max_draft_attempts=max_draft_attempts,
+            patch_attempts=patch_attempts,
+            max_patch_attempts=max_patch_attempts,
+            critique_accepted=critique_accepted,
+            critique_issues_count=critique_issues_count,
+            compiler_success=compiler_event.success if compiler_event is not None else None,
+        )
 
         events.append(
             AgentStateEvent(
@@ -116,10 +157,14 @@ class EventBroadcaster:
                 node=node_name,
                 conspect_status=conspect_status,
                 draft_attempts=draft_attempts,
+                max_draft_attempts=max_draft_attempts,
                 patch_attempts=patch_attempts,
+                max_patch_attempts=max_patch_attempts,
                 critique_accepted=critique_accepted,
                 critique_summary=critique_summary,
                 critique_issues_count=critique_issues_count,
+                step_progress=step_progress,
+                progress_detail=progress_detail,
                 error_message=raw_error if isinstance(raw_error, str) else None,
                 execution_trace=execution_trace,
                 timestamp=now,
@@ -139,12 +184,6 @@ class EventBroadcaster:
                 )
             )
 
-        compiler_event = _extract_compiler_event(
-            session_id=session_id,
-            node_name=node_name,
-            state_update=state_update,
-            timestamp=now,
-        )
         if compiler_event is not None:
             events.append(compiler_event)
 
@@ -228,6 +267,48 @@ def _coerce_optional_int(raw: object) -> int | None:
     if isinstance(raw, int) and not isinstance(raw, bool):
         return raw
     return None
+
+
+def _compute_node_step_progress(
+    *,
+    node_name: str,
+    draft_attempts: int | None,
+    max_draft_attempts: int | None,
+    patch_attempts: int | None,
+    max_patch_attempts: int | None,
+    critique_accepted: bool | None,
+    critique_issues_count: int | None,
+    compiler_success: bool | None,
+) -> tuple[int, str | None]:
+    """Compute step completion percentage and label detail for a finished LangGraph node."""
+    normalized = node_name.lower()
+    if normalized == "drafting":
+        if draft_attempts is not None and max_draft_attempts:
+            return 100, f"Draft {draft_attempts}/{max_draft_attempts}"
+        return 100, None
+
+    if normalized in ("critic", "critiquing"):
+        if critique_accepted is True:
+            return 100, "Approved"
+        if critique_accepted is False:
+            issues = critique_issues_count or 0
+            return 100, f"Revision ({issues} issue{'s' if issues != 1 else ''})"
+        return 100, None
+
+    if normalized in ("compiler", "compiling"):
+        if compiler_success is True:
+            return 100, "Clean compile"
+        if compiler_success is False:
+            return 100, "Compile errors"
+        return 100, None
+
+    if normalized == "patching":
+        attempts = patch_attempts or 1
+        budget = max_patch_attempts or 3
+        pct = min(95, max(20, round((attempts / max(1, budget)) * 90)))
+        return pct, f"Patch {attempts}/{budget}"
+
+    return 100, None
 
 
 def _extract_critique_fields(

@@ -190,12 +190,27 @@ export interface AgentStateEventDto {
   node: string
   conspect_status: ConspectStatus | null
   draft_attempts: number | null
+  max_draft_attempts?: number | null
   patch_attempts: number | null
+  max_patch_attempts?: number | null
   critique_accepted: boolean | null
   critique_summary: string | null
   critique_issues_count: number | null
+  step_progress?: number | null
+  progress_detail?: string | null
   error_message: string | null
   execution_trace: string[]
+  timestamp: string
+}
+
+export interface StageProgressEventDto {
+  type: 'stage_progress'
+  session_id: string
+  stage: string
+  step_progress: number
+  detail?: string | null
+  batch_index?: number | null
+  total_batches?: number | null
   timestamp: string
 }
 
@@ -237,6 +252,7 @@ export interface WebSocketPongEventDto {
 export type StreamEventDto =
   | SessionStatusEventDto
   | AgentStateEventDto
+  | StageProgressEventDto
   | CompilerLogEventDto
   | DraftLatexSnapshotEventDto
   | WebSocketErrorEventDto

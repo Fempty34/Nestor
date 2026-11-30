@@ -49,16 +49,12 @@ export const NESTOR_STEP_DEFINITIONS: ReadonlyArray<{ id: Exclude<PipelineStepId
   { id: 'patching', label: 'Patching' },
 ]
 
-const STAGE_PROGRESS: Record<LectureStatus, number> = {
-  pending: 4,
-  preprocessing: 18,
-  drafting: 38,
-  critic: 58,
-  compiling: 78,
-  patching: 90,
-  hitl_pause: 65,
-  completed: 100,
-  failed: 0,
+const STAGE_WEIGHTS: Record<Exclude<PipelineStepId, 'hitl_pause'>, number> = {
+  preprocessing: 25,
+  drafting: 25,
+  critic: 20,
+  compiling: 20,
+  patching: 10,
 }
 
 const MAX_ACTIVITY_LOG_ENTRIES = 200
@@ -144,14 +140,32 @@ function resolvePausedStepId(
   return executionTrace.length === 0 ? 'preprocessing' : 'compiling'
 }
 
+function clampPercent(value: number): number {
+  return Math.max(0, Math.min(100, Math.round(value)))
+}
+
 export function buildPipelineSteps(params: {
   status: LectureStatus
   conspectStatus?: ConspectStatus | null
   executionTrace?: string[]
   pendingNodes?: string[]
   previousSteps?: PipelineStep[]
+  activeStepProgress?: number | null
+  activeStepDetail?: string | null
+  completedNodeId?: Exclude<PipelineStepId, 'hitl_pause'> | null
+  completedNodeDetail?: string | null
 }): PipelineStep[] {
-  const { status, conspectStatus = null, executionTrace = [], pendingNodes = [], previousSteps = [] } = params
+  const {
+    status,
+    conspectStatus = null,
+    executionTrace = [],
+    pendingNodes = [],
+    previousSteps = [],
+    activeStepProgress = null,
+    activeStepDetail,
+    completedNodeId = null,
+    completedNodeDetail,
+  } = params
   const visited = new Set(
     executionTrace
       .map((node) => normalizeNodeToStepId(node))
@@ -160,13 +174,22 @@ export function buildPipelineSteps(params: {
   const previousMap = new Map(previousSteps.map((step) => [step.id, step]))
 
   if (status === 'completed') {
-    return NESTOR_STEP_DEFINITIONS.map((def) => ({
-      id: def.id,
-      label: def.label,
-      status: 'completed' as PipelineStepStatus,
-      progress: 100,
-      detail: def.id === 'patching' && !visited.has('patching') ? 'Clean compile' : undefined,
-    }))
+    return NESTOR_STEP_DEFINITIONS.map((def) => {
+      const prev = previousMap.get(def.id)
+      const detail =
+        def.id === 'patching' && !visited.has('patching')
+          ? 'Clean compile'
+          : def.id === completedNodeId && completedNodeDetail
+            ? completedNodeDetail
+            : prev?.detail
+      return {
+        id: def.id,
+        label: def.label,
+        status: 'completed' as PipelineStepStatus,
+        progress: 100,
+        detail,
+      }
+    })
   }
 
   if (status === 'pending') {
@@ -196,26 +219,52 @@ export function buildPipelineSteps(params: {
         label: def.label,
         status: 'completed',
         progress: 100,
+        detail:
+          def.id === completedNodeId && completedNodeDetail !== undefined
+            ? completedNodeDetail ?? undefined
+            : prev?.status === 'completed'
+              ? prev.detail
+              : undefined,
       }
     }
     if (index === targetIndex) {
       if (status === 'failed') {
-        return { id: def.id, label: def.label, status: 'failed', progress: prev?.progress ?? 50 }
+        return {
+          id: def.id,
+          label: def.label,
+          status: 'failed',
+          progress: clampPercent(activeStepProgress ?? prev?.progress ?? 0),
+          detail: activeStepDetail ?? prev?.detail,
+        }
       }
       if (status === 'hitl_pause') {
         return {
           id: def.id,
           label: def.label,
           status: 'hitl_pause',
-          progress: prev?.progress ?? 60,
-          detail: 'Awaiting review',
+          progress: clampPercent(activeStepProgress ?? prev?.progress ?? 0),
+          detail: activeStepDetail ?? 'Awaiting review',
         }
       }
+      const fallbackStart = visited.has(def.id) ? 15 : 5
+      const resolvedProgress =
+        activeStepProgress !== null && activeStepProgress !== undefined
+          ? clampPercent(activeStepProgress)
+          : prev?.status === 'processing'
+            ? prev.progress
+            : fallbackStart
+      const resolvedDetail =
+        activeStepDetail !== undefined
+          ? activeStepDetail ?? undefined
+          : prev?.status === 'processing'
+            ? prev.detail
+            : undefined
       return {
         id: def.id,
         label: def.label,
         status: 'processing',
-        progress: prev?.status === 'processing' ? prev.progress : 45,
+        progress: resolvedProgress,
+        detail: resolvedDetail,
       }
     }
     return {
@@ -229,11 +278,24 @@ export function buildPipelineSteps(params: {
 
 export function computeLectureProgress(status: LectureStatus, steps: PipelineStep[]): number {
   if (status === 'completed') return 100
-  if (status === 'hitl_pause' || status === 'failed') {
-    const completedSteps = steps.filter((step) => step.status === 'completed').length
-    return Math.max(12, Math.round((completedSteps / Math.max(1, steps.length)) * 100))
+  if (status === 'pending') return 0
+  if (steps.length === 0) return 0
+
+  let total = 0
+  for (const step of steps) {
+    const weight =
+      STAGE_WEIGHTS[step.id as Exclude<PipelineStepId, 'hitl_pause'>] ?? 100 / steps.length
+    if (step.status === 'completed') {
+      total += weight
+    } else if (
+      step.status === 'processing' ||
+      step.status === 'hitl_pause' ||
+      step.status === 'failed'
+    ) {
+      total += weight * (clampPercent(step.progress) / 100)
+    }
   }
-  return STAGE_PROGRESS[status]
+  return clampPercent(total)
 }
 
 function buildPdfUrl(sessionId: string, hasPdf: boolean, explicitPdfUrl?: string | null): string | null {
@@ -428,6 +490,27 @@ export function applyStreamEvent(lecture: LectureJob, event: StreamEventDto): Le
     }
   }
 
+  if (event.type === 'stage_progress') {
+    if (isHistoricalReplayEvent(event.timestamp, lecture.updatedAt)) {
+      return lecture
+    }
+    const targetStage = normalizeNodeToStepId(event.stage)
+    const steps = lecture.steps.map((step) => {
+      if (step.id !== targetStage) return step
+      return {
+        ...step,
+        progress: clampPercent(event.step_progress),
+        detail: event.detail ?? step.detail,
+      }
+    })
+    return {
+      ...lecture,
+      steps,
+      progress: computeLectureProgress(lecture.status, steps),
+      updatedAt: event.timestamp,
+    }
+  }
+
   if (event.type === 'agent_state') {
     const activityEntry = formatAgentStateEntry(event)
     if (isHistoricalReplayEvent(event.timestamp, lecture.updatedAt)) {
@@ -447,12 +530,38 @@ export function applyStreamEvent(lecture: LectureJob, event: StreamEventDto): Le
             ? nodeStage
             : lecture.status
     const executionTrace = event.execution_trace.length > 0 ? event.execution_trace : lecture.executionTrace ?? []
+    const completedNodeId =
+      nodeStage && nodeStage !== 'hitl_pause' ? nodeStage : null
+
+    let activeStepProgress: number | null = null
+    let activeStepDetail: string | null | undefined = undefined
+    if (completedNodeId === status) {
+      activeStepProgress = event.step_progress ?? null
+      activeStepDetail = event.progress_detail
+    } else if (status === 'drafting' && event.draft_attempts && event.max_draft_attempts) {
+      activeStepProgress = Math.min(
+        85,
+        Math.round((event.draft_attempts / Math.max(1, event.max_draft_attempts)) * 60),
+      )
+      activeStepDetail = `Revision ${event.draft_attempts}/${event.max_draft_attempts}`
+    } else if (status === 'patching' && event.patch_attempts && event.max_patch_attempts) {
+      activeStepProgress = Math.min(
+        90,
+        Math.round((event.patch_attempts / Math.max(1, event.max_patch_attempts)) * 85),
+      )
+      activeStepDetail = `Patch ${event.patch_attempts}/${event.max_patch_attempts}`
+    }
+
     const steps = buildPipelineSteps({
       status,
       conspectStatus: event.conspect_status ?? lecture.conspectStatus,
       executionTrace,
       pendingNodes: lecture.pendingNodes,
       previousSteps: lecture.steps,
+      activeStepProgress,
+      activeStepDetail,
+      completedNodeId,
+      completedNodeDetail: event.progress_detail,
     })
 
     return {
@@ -491,9 +600,19 @@ export function applyStreamEvent(lecture: LectureJob, event: StreamEventDto): Le
   }
 
   if (event.type === 'draft_latex_snapshot') {
+    const snapshotStage = normalizeNodeToStepId(event.node)
+    const steps = lecture.steps.map((step) => {
+      if (step.id !== snapshotStage || step.status !== 'processing') return step
+      return {
+        ...step,
+        progress: Math.max(step.progress, 75),
+      }
+    })
     return {
       ...lecture,
       draftTex: event.draft_tex,
+      steps,
+      progress: computeLectureProgress(lecture.status, steps),
       updatedAt: event.timestamp,
       activityLog: appendActivityLog(lecture.activityLog, {
         timestamp: event.timestamp,
@@ -881,6 +1000,26 @@ function createMockEventsForStage(job: LectureJob): StreamEventDto[] {
       ]
     case 'preprocessing':
       return [
+        {
+          type: 'stage_progress',
+          session_id: job.id,
+          stage: 'preprocessing',
+          step_progress: 58,
+          detail: 'Batch 1/2 extracted',
+          batch_index: 1,
+          total_batches: 2,
+          timestamp: now,
+        },
+        {
+          type: 'stage_progress',
+          session_id: job.id,
+          stage: 'preprocessing',
+          step_progress: 95,
+          detail: 'Batch 2/2 extracted',
+          batch_index: 2,
+          total_batches: 2,
+          timestamp: now,
+        },
         {
           type: 'session_status',
           session_id: job.id,
@@ -1351,6 +1490,7 @@ export async function uploadLecture(payload: UploadLecturePayload): Promise<Uplo
     const sourceName = file.name
     const now = new Date().toISOString()
     const id = `job-${Date.now()}`
+    const prepSteps = buildPipelineSteps({ status: 'preprocessing', executionTrace: [] })
     const job: LectureJob = {
       id,
       threadId: id,
@@ -1360,12 +1500,12 @@ export async function uploadLecture(payload: UploadLecturePayload): Promise<Uplo
       status: 'preprocessing',
       sessionStatus: 'preprocessing',
       conspectStatus: 'pending',
-      progress: STAGE_PROGRESS.preprocessing,
+      progress: computeLectureProgress('preprocessing', prepSteps),
       createdAt: now,
       updatedAt: now,
       pdfUrl: null,
       executionTrace: [],
-      steps: buildPipelineSteps({ status: 'preprocessing', executionTrace: [] }),
+      steps: prepSteps,
       activityLog: [
         {
           id: `${now}|session_status|preprocessing|Upload accepted`,
@@ -1420,6 +1560,7 @@ export async function replaceLecture(lectureId: string, formData: FormData): Pro
     const file = formData.get('file')
     if (!(file instanceof File)) throw new Error('Replacement video is required')
     const now = new Date().toISOString()
+    const prepSteps = buildPipelineSteps({ status: 'preprocessing', executionTrace: [] })
     const job: LectureJob = {
       ...previous,
       sourceName: file.name,
@@ -1427,13 +1568,13 @@ export async function replaceLecture(lectureId: string, formData: FormData): Pro
       status: 'preprocessing',
       sessionStatus: 'preprocessing',
       conspectStatus: 'pending',
-      progress: STAGE_PROGRESS.preprocessing,
+      progress: computeLectureProgress('preprocessing', prepSteps),
       pdfUrl: null,
       error: undefined,
       hitlReason: null,
       executionTrace: [],
       updatedAt: now,
-      steps: buildPipelineSteps({ status: 'preprocessing', executionTrace: [] }),
+      steps: prepSteps,
       activityLog: appendActivityLog(previous.activityLog, {
         timestamp: now,
         kind: 'session_status',
@@ -1460,6 +1601,10 @@ export async function retryLecture(lectureId: string): Promise<UploadLectureResp
     if (!previous) throw new Error('Lecture not found')
     const now = new Date().toISOString()
     const nextStatus: LectureStatus = previous.status === 'hitl_pause' ? 'compiling' : 'preprocessing'
+    const nextSteps = buildPipelineSteps({
+      status: nextStatus,
+      executionTrace: nextStatus === 'compiling' ? previous.executionTrace : [],
+    })
     const job: LectureJob = {
       ...previous,
       status: nextStatus,
@@ -1468,14 +1613,11 @@ export async function retryLecture(lectureId: string): Promise<UploadLectureResp
       isInterrupted: false,
       pendingNodes: [],
       hitlReason: null,
-      progress: STAGE_PROGRESS[nextStatus],
+      progress: computeLectureProgress(nextStatus, nextSteps),
       pdfUrl: null,
       error: undefined,
       updatedAt: now,
-      steps: buildPipelineSteps({
-        status: nextStatus,
-        executionTrace: nextStatus === 'compiling' ? previous.executionTrace : [],
-      }),
+      steps: nextSteps,
       activityLog: appendActivityLog(previous.activityLog, {
         timestamp: now,
         kind: 'session_status',

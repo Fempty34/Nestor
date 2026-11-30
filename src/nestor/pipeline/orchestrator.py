@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import inspect
 import logging
 from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
@@ -892,14 +893,48 @@ class PipelineOrchestrator:
                         SessionStatus.PREPROCESSING,
                         reason="Starting lecture preprocessing",
                     )
+                    await self._notify_stage_progress(
+                        session_id=session_id,
+                        stage="preprocessing",
+                        progress=5,
+                        detail="Starting audio & video extraction",
+                    )
                     prep_kwargs: dict[str, Any] = {"course_metadata": course_metadata}
                     if runtime_config is not None:
                         prep_kwargs["fps"] = runtime_config.fps
                         prep_kwargs["batch_duration"] = runtime_config.segment_duration
                         prep_kwargs["multimodal_model"] = runtime_config.multimodal_model
+
+                    async def _on_prep_progress(
+                        progress: int,
+                        detail: str | None = None,
+                        batch_index: int | None = None,
+                        total_batches: int | None = None,
+                    ) -> None:
+                        await self._notify_stage_progress(
+                            session_id=session_id,
+                            stage="preprocessing",
+                            progress=progress,
+                            detail=detail,
+                            batch_index=batch_index,
+                            total_batches=total_batches,
+                        )
+
+                    process_params = inspect.signature(self._preprocessor.process).parameters
+                    if "on_progress" in process_params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in process_params.values()
+                    ):
+                        prep_kwargs["on_progress"] = _on_prep_progress
+
                     prep_result = await self._preprocessor.process(
                         video_path,
                         **prep_kwargs,
+                    )
+                    await self._notify_stage_progress(
+                        session_id=session_id,
+                        stage="preprocessing",
+                        progress=100,
+                        detail="Preprocessing complete",
                     )
 
                     if policy.pause_after_preprocessing:
@@ -1231,11 +1266,20 @@ class PipelineOrchestrator:
                 if node_name.startswith("__") or not isinstance(node_update, Mapping):
                     continue
                 self._merge_state_update(accumulated_state, node_update)
+                enriched_update = dict(node_update)
+                for key in (
+                    "max_draft_attempts",
+                    "max_patch_attempts",
+                    "draft_attempts",
+                    "patch_attempts",
+                ):
+                    if key not in enriched_update and key in accumulated_state:
+                        enriched_update[key] = accumulated_state[key]
                 await self._notify_graph_node_update(
                     session_id=session_id,
                     thread_id=thread_id,
                     node_name=node_name,
-                    state_update=node_update,
+                    state_update=enriched_update,
                 )
 
         snapshot = await self._get_graph_snapshot(config)
@@ -1277,6 +1321,39 @@ class PipelineOrchestrator:
                     "Pipeline observer '%s' failed during on_graph_node_update (%s) for session '%s'",
                     type(observer).__name__,
                     node_name,
+                    session_id,
+                    exc_info=True,
+                )
+
+    async def _notify_stage_progress(
+        self,
+        *,
+        session_id: str,
+        stage: str,
+        progress: int,
+        detail: str | None = None,
+        batch_index: int | None = None,
+        total_batches: int | None = None,
+    ) -> None:
+        if not self._observers:
+            return
+        for observer in tuple(self._observers):
+            if not hasattr(observer, "on_stage_progress"):
+                continue
+            try:
+                await observer.on_stage_progress(
+                    session_id,
+                    stage,
+                    progress,
+                    detail,
+                    batch_index=batch_index,
+                    total_batches=total_batches,
+                )
+            except Exception:
+                logger.warning(
+                    "Pipeline observer '%s' failed during on_stage_progress (%s) for session '%s'",
+                    type(observer).__name__,
+                    stage,
                     session_id,
                     exc_info=True,
                 )
