@@ -14,12 +14,15 @@ export type BlockNode =
   | {
       type: 'callout'
       kind: string
+      kindLabel?: string
       title?: string
+      titleNodes?: InlineNode[]
       children: BlockNode[]
     }
 
 export interface ParsedLatexDocument {
   title?: string
+  titleNodes?: InlineNode[]
   blocks: BlockNode[]
 }
 
@@ -35,6 +38,26 @@ const CALLOUT_ENVIRONMENTS = new Set([
   'note',
   'claim',
   'axiom',
+  'exercise',
+  'problem',
+  'solution',
+  'conjecture',
+  'fact',
+  'observation',
+  'notation',
+  'assumption',
+  'summary',
+  'warning',
+  'abstract',
+])
+
+const CONTAINER_ENVIRONMENTS = new Set([
+  'center',
+  'flushleft',
+  'flushright',
+  'quote',
+  'quotation',
+  'minipage',
 ])
 
 const DISPLAY_MATH_ENVIRONMENTS = new Map<string, 'unwrap' | 'aligned' | 'gathered'>([
@@ -43,11 +66,23 @@ const DISPLAY_MATH_ENVIRONMENTS = new Map<string, 'unwrap' | 'aligned' | 'gather
   ['displaymath', 'unwrap'],
   ['align', 'aligned'],
   ['align*', 'aligned'],
+  ['flalign', 'aligned'],
+  ['flalign*', 'aligned'],
+  ['eqnarray', 'aligned'],
+  ['eqnarray*', 'aligned'],
   ['gather', 'gathered'],
   ['gather*', 'gathered'],
   ['multline', 'gathered'],
   ['multline*', 'gathered'],
 ])
+
+function isEscaped(source: string, index: number): boolean {
+  let slashCount = 0
+  for (let i = index - 1; i >= 0 && source[i] === '\\'; i -= 1) {
+    slashCount += 1
+  }
+  return slashCount % 2 === 1
+}
 
 function readBracedArg(source: string, startIndex: number): { value: string; nextIndex: number } | null {
   let cursor = startIndex
@@ -102,7 +137,7 @@ function stripLatexComments(source: string): string {
     .split(/\r?\n/)
     .map((line) => {
       for (let i = 0; i < line.length; i += 1) {
-        if (line[i] === '%' && (i === 0 || line[i - 1] !== '\\')) {
+        if (line[i] === '%' && !isEscaped(line, i)) {
           return line.slice(0, i)
         }
       }
@@ -111,35 +146,114 @@ function stripLatexComments(source: string): string {
     .join('\n')
 }
 
-function extractBodyAndTitle(rawSource: string): { title?: string; body: string } {
-  const cleaned = stripLatexComments(rawSource)
-  const titleMatch = cleaned.match(/\\title\s*\{([^}]*)\}/)
-  const title = titleMatch?.[1]?.trim() || undefined
+function stripCommandWithArg(source: string, commandName: string): string {
+  const pattern = new RegExp(`\\\\${commandName}(?![a-zA-Z])`, 'g')
+  let result = ''
+  let lastIndex = 0
+  let match: RegExpExecArray | null
 
+  while ((match = pattern.exec(source)) !== null) {
+    const arg = readBracedArg(source, match.index + match[0].length)
+    if (!arg) continue
+    result += source.slice(lastIndex, match.index)
+    lastIndex = arg.nextIndex
+    pattern.lastIndex = arg.nextIndex
+  }
+  result += source.slice(lastIndex)
+  return result
+}
+
+function extractCustomTheoremLabels(preamble: string): Map<string, string> {
+  const map = new Map<string, string>()
+  const pattern = /\\newtheorem\*?\s*\{([a-zA-Z*]+)\}/g
+  let match: RegExpExecArray | null
+
+  while ((match = pattern.exec(preamble)) !== null) {
+    const envName = match[1].toLowerCase()
+    let cursor = match.index + match[0].length
+    const maybeSibling = readBracketArg(preamble, cursor)
+    if (maybeSibling) cursor = maybeSibling.nextIndex
+    const labelArg = readBracedArg(preamble, cursor)
+    if (labelArg) {
+      const cleanLabel = normalizePlainSegment(labelArg.value.trim())
+      if (cleanLabel) {
+        map.set(envName, cleanLabel)
+      }
+    }
+  }
+  return map
+}
+
+function extractTitleFromPreamble(source: string): string | undefined {
+  const match = source.match(/\\title(?![a-zA-Z])/)
+  if (!match || match.index === undefined) return undefined
+  const arg = readBracedArg(source, match.index + match[0].length)
+  return arg?.value.trim() || undefined
+}
+
+function extractBodyAndMetadata(rawSource: string): {
+  title?: string
+  body: string
+  customCallouts: Map<string, string>
+} {
+  const cleaned = stripLatexComments(rawSource)
   const beginDoc = cleaned.indexOf('\\begin{document}')
-  let body = beginDoc >= 0 ? cleaned.slice(beginDoc + '\\begin{document}'.length) : cleaned
-  const endDoc = body.indexOf('\\end{document}')
-  if (endDoc >= 0) {
-    body = body.slice(0, endDoc)
+  const preamble = beginDoc >= 0 ? cleaned.slice(0, beginDoc) : cleaned
+  const title = extractTitleFromPreamble(preamble) ?? extractTitleFromPreamble(cleaned)
+  const customCallouts = extractCustomTheoremLabels(preamble)
+
+  let body: string
+  if (beginDoc >= 0) {
+    body = cleaned.slice(beginDoc + '\\begin{document}'.length)
+    const endDoc = body.indexOf('\\end{document}')
+    if (endDoc >= 0) {
+      body = body.slice(0, endDoc)
+    }
+  } else if (/\\(?:documentclass|usepackage|newtheorem)(?![a-zA-Z])/.test(cleaned)) {
+    // Preamble-only input while user/LLM is still authoring \begin{document}.
+    body = ''
+  } else {
+    body = cleaned
   }
 
-  body = body.replace(/\\maketitle\b/g, '').trim()
-  return { title, body }
+  body = stripCommandWithArg(body, 'label')
+  body = stripCommandWithArg(body, 'thispagestyle')
+  body = stripCommandWithArg(body, 'pagestyle')
+  body = body
+    .replace(/\\(?:maketitle|tableofcontents|newpage|clearpage|pagebreak|noindent)\b/g, '')
+    .trim()
+
+  return { title, body, customCallouts }
 }
 
 function normalizePlainSegment(text: string): string {
   return text
+    .replace(/\\textbackslash(?![a-zA-Z])\s*/g, '\\')
+    .replace(/\\(?:ldots|dots)(?![a-zA-Z])\s*/g, '…')
+    .replace(/\\qquad(?![a-zA-Z])\s*/g, '    ')
+    .replace(/\\quad(?![a-zA-Z])\s*/g, '  ')
     .replace(/\\&/g, '&')
     .replace(/\\%/g, '%')
     .replace(/\\\$/g, '$')
     .replace(/\\_/g, '_')
+    .replace(/\\#/g, '#')
     .replace(/\\\{/g, '{')
     .replace(/\\\}/g, '}')
+    .replace(/\\ /g, ' ')
     .replace(/---/g, '—')
     .replace(/--/g, '–')
     .replace(/``/g, '“')
     .replace(/''/g, '”')
     .replace(/~/g, ' ')
+}
+
+function findUnescapedDollar(source: string, fromIndex: number): number {
+  for (let i = fromIndex; i < source.length; i += 1) {
+    if (source[i] === '$' && !isEscaped(source, i)) {
+      return i
+    }
+  }
+  return -1
 }
 
 export function parseInlineLatex(source: string): InlineNode[] {
@@ -158,7 +272,7 @@ export function parseInlineLatex(source: string): InlineNode[] {
 
   while (i < source.length) {
     // Inline math \( ... \)
-    if (source.startsWith('\\(', i)) {
+    if (source.startsWith('\\(', i) && !isEscaped(source, i)) {
       const end = source.indexOf('\\)', i + 2)
       if (end !== -1) {
         flushBuffer()
@@ -168,14 +282,25 @@ export function parseInlineLatex(source: string): InlineNode[] {
       }
     }
 
-    // Inline math $ ... $ (single $)
-    if (source[i] === '$' && (i === 0 || source[i - 1] !== '\\') && source[i + 1] !== '$') {
-      let end = i + 1
+    // Inline fallback for $$ ... $$ if encountered inside inline context (e.g. list item)
+    if (source.startsWith('$$', i) && !isEscaped(source, i)) {
+      let end = i + 2
       while (end < source.length) {
-        if (source[end] === '$' && source[end - 1] !== '\\') break
+        if (source.startsWith('$$', end) && !isEscaped(source, end)) break
         end += 1
       }
       if (end < source.length) {
+        flushBuffer()
+        nodes.push({ type: 'math', tex: cleanMathTex(source.slice(i + 2, end)) })
+        i = end + 2
+        continue
+      }
+    }
+
+    // Inline math $ ... $ (single $)
+    if (source[i] === '$' && !isEscaped(source, i) && source[i + 1] !== '$') {
+      const end = findUnescapedDollar(source, i + 1)
+      if (end !== -1) {
         flushBuffer()
         nodes.push({ type: 'math', tex: source.slice(i + 1, end).trim() })
         i = end + 1
@@ -220,12 +345,50 @@ export function parseInlineLatex(source: string): InlineNode[] {
       }
     }
 
-    const codeMatch = source.slice(i).match(/^\\texttt(?![a-zA-Z])/)
+    const plainWrapMatch = source.slice(i).match(/^\\(underline|textrm|textsf|textsc|text)(?![a-zA-Z])/)
+    if (plainWrapMatch) {
+      const arg = readBracedArg(source, i + plainWrapMatch[0].length)
+      if (arg) {
+        flushBuffer()
+        nodes.push(...parseInlineLatex(arg.value))
+        i = arg.nextIndex
+        continue
+      }
+    }
+
+    const codeMatch = source.slice(i).match(/^\\(texttt|url)(?![a-zA-Z])/)
     if (codeMatch) {
       const arg = readBracedArg(source, i + codeMatch[0].length)
       if (arg) {
         flushBuffer()
         nodes.push({ type: 'code', text: normalizePlainSegment(arg.value) })
+        i = arg.nextIndex
+        continue
+      }
+    }
+
+    const hrefMatch = source.slice(i).match(/^\\href(?![a-zA-Z])/)
+    if (hrefMatch) {
+      const urlArg = readBracedArg(source, i + hrefMatch[0].length)
+      const labelArg = urlArg ? readBracedArg(source, urlArg.nextIndex) : null
+      if (urlArg && labelArg) {
+        flushBuffer()
+        nodes.push(...parseInlineLatex(labelArg.value))
+        i = labelArg.nextIndex
+        continue
+      }
+    }
+
+    const refMatch = source.slice(i).match(/^\\(eqref|ref|pageref|cite)(?![a-zA-Z])/)
+    if (refMatch) {
+      const arg = readBracedArg(source, i + refMatch[0].length)
+      if (arg) {
+        flushBuffer()
+        const label = arg.value.trim()
+        nodes.push({
+          type: 'code',
+          text: refMatch[1] === 'eqref' ? `(${label})` : `[${label}]`,
+        })
         i = arg.nextIndex
         continue
       }
@@ -239,28 +402,97 @@ export function parseInlineLatex(source: string): InlineNode[] {
   return nodes
 }
 
+function cleanMathTex(tex: string): string {
+  return stripCommandWithArg(tex, 'label')
+    .replace(/\\(?:nonumber|notag)(?![a-zA-Z])/g, '')
+    .trim()
+}
+
+function findMatchingEnvEnd(source: string, envName: string, searchFrom: number): number {
+  const escapedName = envName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const tagRegex = new RegExp(`\\\\(begin|end)\\{${escapedName}\\}`, 'g')
+  tagRegex.lastIndex = searchFrom
+
+  let depth = 1
+  let match: RegExpExecArray | null
+  while ((match = tagRegex.exec(source)) !== null) {
+    if (match[1] === 'begin') {
+      depth += 1
+    } else {
+      depth -= 1
+      if (depth === 0) {
+        return match.index
+      }
+    }
+  }
+  return -1
+}
+
+function splitTopLevelListItems(body: string): string[] {
+  const items: string[] = []
+  let depth = 0
+  let currentStart = -1
+  let i = 0
+
+  while (i < body.length) {
+    if (body.startsWith('\\begin{itemize}', i) || body.startsWith('\\begin{enumerate}', i)) {
+      depth += 1
+      i += body[i + 7] === 'i' ? '\\begin{itemize}'.length : '\\begin{enumerate}'.length
+      continue
+    }
+    if (body.startsWith('\\end{itemize}', i) || body.startsWith('\\end{enumerate}', i)) {
+      depth = Math.max(0, depth - 1)
+      i += body[i + 5] === 'i' ? '\\end{itemize}'.length : '\\end{enumerate}'.length
+      continue
+    }
+    if (depth === 0 && body.startsWith('\\item', i) && !/[a-zA-Z]/.test(body[i + 5] ?? '')) {
+      if (currentStart !== -1) {
+        items.push(body.slice(currentStart, i))
+      }
+      currentStart = i + 5
+      i += 5
+      continue
+    }
+    i += 1
+  }
+
+  if (currentStart !== -1) {
+    items.push(body.slice(currentStart))
+  }
+  return items
+}
+
 function parseListItems(body: string): InlineNode[][] {
-  const parts = body.split(/\\item\b/)
-  return parts
-    .slice(1)
+  return splitTopLevelListItems(body)
     .map((item) => item.trim())
     .filter(Boolean)
-    .map((item) => parseInlineLatex(item.replace(/\s+/g, ' ')))
+    .map((item) => {
+      const opt = readBracketArg(item, 0)
+      if (opt) {
+        const rest = item.slice(opt.nextIndex).trim()
+        const labelNodes: InlineNode[] = [
+          { type: 'bold', children: parseInlineLatex(opt.value.trim()) },
+          { type: 'text', text: ' ' },
+        ]
+        return [...labelNodes, ...parseInlineLatex(rest.replace(/\s+/g, ' '))]
+      }
+      return parseInlineLatex(item.replace(/\s+/g, ' '))
+    })
 }
 
 function transformMathEnvironment(envName: string, inner: string): string {
   const mode = DISPLAY_MATH_ENVIRONMENTS.get(envName)
-  const trimmed = inner.trim()
+  const cleaned = cleanMathTex(inner)
   if (mode === 'aligned') {
-    return `\\begin{aligned}\n${trimmed}\n\\end{aligned}`
+    return `\\begin{aligned}\n${cleaned}\n\\end{aligned}`
   }
   if (mode === 'gathered') {
-    return `\\begin{gathered}\n${trimmed}\n\\end{gathered}`
+    return `\\begin{gathered}\n${cleaned}\n\\end{gathered}`
   }
-  return trimmed
+  return cleaned
 }
 
-function parseBlocks(source: string): BlockNode[] {
+function parseBlocks(source: string, customCallouts: Map<string, string>): BlockNode[] {
   const blocks: BlockNode[] = []
   let cursor = 0
   let paragraphBuffer = ''
@@ -280,18 +512,22 @@ function parseBlocks(source: string): BlockNode[] {
   while (cursor < source.length) {
     const rest = source.slice(cursor)
 
-    // Headings: \section, \subsection, \subsubsection (with optional *)
-    const headingMatch = rest.match(/^\\(sub)*section\*?(?=\s*\{)/)
+    // Headings: \section, \subsection, \subsubsection, \paragraph (with optional * and [short])
+    const headingMatch = rest.match(/^\\(?:(sub)*section|paragraph)\*?(?=\s*[\[{])/)
     if (headingMatch) {
       const cmd = headingMatch[0]
-      const arg = readBracedArg(source, cursor + cmd.length)
+      let argCursor = cursor + cmd.length
+      const shortArg = readBracketArg(source, argCursor)
+      if (shortArg) argCursor = shortArg.nextIndex
+      const arg = readBracedArg(source, argCursor)
       if (arg) {
         flushParagraph()
-        const level: 1 | 2 | 3 = cmd.startsWith('\\subsubsection')
-          ? 3
-          : cmd.startsWith('\\subsection')
-            ? 2
-            : 1
+        const level: 1 | 2 | 3 =
+          cmd.startsWith('\\subsubsection') || cmd.startsWith('\\paragraph')
+            ? 3
+            : cmd.startsWith('\\subsection')
+              ? 2
+              : 1
         blocks.push({ type: 'heading', level, children: parseInlineLatex(arg.value.trim()) })
         cursor = arg.nextIndex
         continue
@@ -299,22 +535,26 @@ function parseBlocks(source: string): BlockNode[] {
     }
 
     // Display math \[ ... \]
-    if (rest.startsWith('\\[')) {
+    if (rest.startsWith('\\[') && !isEscaped(source, cursor)) {
       const closeIndex = source.indexOf('\\]', cursor + 2)
       if (closeIndex !== -1) {
         flushParagraph()
-        blocks.push({ type: 'displayMath', tex: source.slice(cursor + 2, closeIndex).trim() })
+        blocks.push({ type: 'displayMath', tex: cleanMathTex(source.slice(cursor + 2, closeIndex)) })
         cursor = closeIndex + 2
         continue
       }
     }
 
     // Display math $$ ... $$
-    if (rest.startsWith('$$')) {
-      const closeIndex = source.indexOf('$$', cursor + 2)
-      if (closeIndex !== -1) {
+    if (rest.startsWith('$$') && !isEscaped(source, cursor)) {
+      let closeIndex = cursor + 2
+      while (closeIndex < source.length) {
+        if (source.startsWith('$$', closeIndex) && !isEscaped(source, closeIndex)) break
+        closeIndex += 1
+      }
+      if (closeIndex < source.length) {
         flushParagraph()
-        blocks.push({ type: 'displayMath', tex: source.slice(cursor + 2, closeIndex).trim() })
+        blocks.push({ type: 'displayMath', tex: cleanMathTex(source.slice(cursor + 2, closeIndex)) })
         cursor = closeIndex + 2
         continue
       }
@@ -324,50 +564,68 @@ function parseBlocks(source: string): BlockNode[] {
     const envMatch = rest.match(/^\\begin\{([a-zA-Z*]+)\}/)
     if (envMatch) {
       const envName = envMatch[1]
+      const normalizedEnv = envName.toLowerCase()
       const endTag = `\\end{${envName}}`
-      const endIndex = source.indexOf(endTag, cursor + envMatch[0].length)
+      const searchStart = cursor + envMatch[0].length
+      const endIndex = findMatchingEnvEnd(source, envName, searchStart)
+
       if (endIndex !== -1) {
-        let innerStart = cursor + envMatch[0].length
-        let title: string | undefined
-        if (CALLOUT_ENVIRONMENTS.has(envName.toLowerCase())) {
+        let innerStart = searchStart
+        const nextCursor = endIndex + endTag.length
+
+        if (DISPLAY_MATH_ENVIRONMENTS.has(normalizedEnv)) {
+          flushParagraph()
+          blocks.push({
+            type: 'displayMath',
+            tex: transformMathEnvironment(normalizedEnv, source.slice(innerStart, endIndex)),
+          })
+          cursor = nextCursor
+          continue
+        }
+
+        if (normalizedEnv === 'itemize' || normalizedEnv === 'enumerate') {
+          flushParagraph()
+          blocks.push({
+            type: 'list',
+            ordered: normalizedEnv === 'enumerate',
+            items: parseListItems(source.slice(innerStart, endIndex)),
+          })
+          cursor = nextCursor
+          continue
+        }
+
+        const customLabel = customCallouts.get(normalizedEnv)
+        if (CALLOUT_ENVIRONMENTS.has(normalizedEnv) || customLabel !== undefined) {
+          flushParagraph()
+          let title: string | undefined
           const optionalTitle = readBracketArg(source, innerStart)
           if (optionalTitle) {
             title = optionalTitle.value.trim()
             innerStart = optionalTitle.nextIndex
           }
-        }
-        const inner = source.slice(innerStart, endIndex)
-        const nextCursor = endIndex + endTag.length
-
-        if (DISPLAY_MATH_ENVIRONMENTS.has(envName)) {
-          flushParagraph()
-          blocks.push({
-            type: 'displayMath',
-            tex: transformMathEnvironment(envName, inner),
-          })
-          cursor = nextCursor
-          continue
-        }
-
-        if (envName === 'itemize' || envName === 'enumerate') {
-          flushParagraph()
-          blocks.push({
-            type: 'list',
-            ordered: envName === 'enumerate',
-            items: parseListItems(inner),
-          })
-          cursor = nextCursor
-          continue
-        }
-
-        if (CALLOUT_ENVIRONMENTS.has(envName.toLowerCase())) {
-          flushParagraph()
+          const inner = source.slice(innerStart, endIndex).trim()
           blocks.push({
             type: 'callout',
-            kind: envName.toLowerCase(),
+            kind: normalizedEnv,
+            kindLabel: customLabel,
             title,
-            children: parseBlocks(inner.trim()),
+            titleNodes: title ? parseInlineLatex(title) : undefined,
+            children: parseBlocks(inner, customCallouts),
           })
+          cursor = nextCursor
+          continue
+        }
+
+        if (CONTAINER_ENVIRONMENTS.has(normalizedEnv)) {
+          flushParagraph()
+          if (normalizedEnv === 'minipage') {
+            const posArg = readBracketArg(source, innerStart)
+            if (posArg) innerStart = posArg.nextIndex
+            const widthArg = readBracedArg(source, innerStart)
+            if (widthArg) innerStart = widthArg.nextIndex
+          }
+          const inner = source.slice(innerStart, endIndex).trim()
+          blocks.push(...parseBlocks(inner, customCallouts))
           cursor = nextCursor
           continue
         }
@@ -386,9 +644,10 @@ export function parseLatexDocument(rawSource: string): ParsedLatexDocument {
   if (!rawSource.trim()) {
     return { blocks: [] }
   }
-  const { title, body } = extractBodyAndTitle(rawSource)
+  const { title, body, customCallouts } = extractBodyAndMetadata(rawSource)
   return {
-    title,
-    blocks: parseBlocks(body),
+    title: title ? normalizePlainSegment(title) : undefined,
+    titleNodes: title ? parseInlineLatex(title) : undefined,
+    blocks: parseBlocks(body, customCallouts),
   }
 }

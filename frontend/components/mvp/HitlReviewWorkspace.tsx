@@ -334,8 +334,23 @@ export function HitlReviewWorkspace({ lectureId }: { lectureId: string }) {
     }
   }
 
+  const resolvedPdfUrl = USE_MOCK_DATA ? mockPdfUrl : lecture?.pdfUrl ?? null
+  const hasAvailablePdf = Boolean(lecture?.hasPdf || resolvedPdfUrl)
+
   const handleDownloadPdf = async () => {
     if (!lecture) return
+    if (!hasAvailablePdf) {
+      const reason =
+        lecture.status === 'hitl_pause'
+          ? 'Compiled PDF is not available yet — approve and resume execution to compile LaTeX with Tectonic.'
+          : lecture.status === 'failed'
+            ? 'Compiled PDF is unavailable because Tectonic compilation failed. Inspect the compiler diagnostics below.'
+            : lecture.status === 'completed'
+              ? 'No compiled PDF artifact is available for this session.'
+              : 'Compiled PDF is not available yet — wait for the compilation stage to finish.'
+      setActionError(reason)
+      return
+    }
     setDownloadingPdf(true)
     setActionError(null)
     try {
@@ -347,7 +362,6 @@ export function HitlReviewWorkspace({ lectureId }: { lectureId: string }) {
     }
   }
 
-  const resolvedPdfUrl = USE_MOCK_DATA ? mockPdfUrl : lecture?.pdfUrl ?? null
   useEffect(() => {
     setPdfLoadError(false)
   }, [resolvedPdfUrl, previewMode])
@@ -426,19 +440,25 @@ export function HitlReviewWorkspace({ lectureId }: { lectureId: string }) {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {lecture.hasPdf && (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={downloadingPdf}
-                onClick={() => void handleDownloadPdf()}
-                className="h-8 gap-1.5 text-xs"
-              >
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={downloadingPdf}
+              title={hasAvailablePdf ? 'Download compiled PDF' : 'Compiled PDF is not available yet'}
+              onClick={() => void handleDownloadPdf()}
+              className={cn(
+                'h-8 gap-1.5 text-xs',
+                !hasAvailablePdf && 'border-dashed text-muted-foreground',
+              )}
+            >
+              {downloadingPdf ? (
+                <LoaderCircle className="size-3.5 animate-spin" />
+              ) : (
                 <FileDown className="size-3.5" />
-                Download PDF
-              </Button>
-            )}
+              )}
+              Download PDF
+            </Button>
 
             {isHitlEditable && (
               <>
