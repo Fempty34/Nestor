@@ -168,6 +168,16 @@ export function PipelineCard({ lecture, course, onRetry, onReplace, onDownload, 
   }
 
   const handleDownload = async () => {
+    if (lecture.hasPdf === false) {
+      const reason =
+        lecture.status === 'hitl_pause'
+          ? `Compiled PDF is not available yet for "${lecture.title}" — resume after HITL review to compile.`
+          : lecture.status === 'failed'
+            ? `Compiled PDF is unavailable for "${lecture.title}" because TeX compilation failed.`
+            : `Compiled PDF is not available for "${lecture.title}". Open Inspect to review LaTeX or diagnostics.`
+      reportError(new Error(reason), reason)
+      return
+    }
     setDownloading(true)
     setCardError(null)
     try {
@@ -270,15 +280,37 @@ export function PipelineCard({ lecture, course, onRetry, onReplace, onDownload, 
         {lecture.status === 'completed' && (
           <Button
             size="sm"
+            variant={lecture.hasPdf === false ? 'outline' : 'default'}
             disabled={downloading}
+            title={
+              lecture.hasPdf === false
+                ? 'Compiled PDF is unavailable for this session'
+                : `Download PDF for ${lecture.title}`
+            }
             onClick={() => void handleDownload()}
-            className="h-8 shrink-0 gap-1.5 text-xs"
+            className={cn(
+              'h-8 shrink-0 gap-1.5 text-xs',
+              lecture.hasPdf === false && 'border-dashed text-muted-foreground',
+            )}
           >
-            <FileDown className="size-4" />
+            {downloading ? (
+              <LoaderCircle className="size-4 animate-spin" />
+            ) : (
+              <FileDown className="size-4" />
+            )}
             Download PDF
           </Button>
         )}
       </div>
+
+      {cardError && (
+        <p
+          role="alert"
+          className="mx-4 mb-3 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-red-200"
+        >
+          {cardError}
+        </p>
+      )}
 
       {(isActive || lecture.status === 'hitl_pause') && (
         <div className="h-1 bg-secondary">
@@ -451,15 +483,6 @@ export function PipelineCard({ lecture, course, onRetry, onReplace, onDownload, 
                 ))}
               </ul>
             </div>
-          )}
-
-          {cardError && (
-            <p
-              role="alert"
-              className="mt-3 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-red-200"
-            >
-              {cardError}
-            </p>
           )}
 
           <Collapsible open={logOpen} onOpenChange={setLogOpen} className="mt-4">

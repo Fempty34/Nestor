@@ -968,12 +968,39 @@ function createMockPdf(title: string) {
   return new Blob([document], { type: 'application/pdf' })
 }
 
+function extractPdfFilename(contentDisposition: string | null, fallbackId: string): string {
+  const fallback = fallbackId.endsWith('.pdf') ? fallbackId : `${fallbackId}.pdf`
+  if (!contentDisposition) return fallback
+
+  const utf8Match = contentDisposition.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\n]+)/i)
+  let rawName = utf8Match?.[1]?.trim()
+  if (rawName) {
+    try {
+      rawName = decodeURIComponent(rawName.replace(/^["']|["']$/g, ''))
+    } catch {
+      rawName = rawName.replace(/^["']|["']$/g, '')
+    }
+  } else {
+    const quotedMatch = contentDisposition.match(/filename\s*=\s*"([^"]+)"/i)
+    const bareMatch = contentDisposition.match(/filename\s*=\s*([^;\n]+)/i)
+    rawName = (quotedMatch?.[1] ?? bareMatch?.[1] ?? '').trim().replace(/^["']|["']$/g, '')
+  }
+
+  const sanitized = rawName.split(/[\\/]/).pop()?.trim()
+  if (!sanitized) return fallback
+  return sanitized.toLowerCase().endsWith('.pdf') ? sanitized : `${sanitized}.pdf`
+}
+
 function savePdf(blob: Blob, fileName: string) {
   const objectUrl = URL.createObjectURL(blob)
   const anchor = document.createElement('a')
   anchor.href = objectUrl
-  anchor.download = fileName.endsWith('.pdf') ? fileName : `${fileName}.pdf`
+  anchor.download = fileName.toLowerCase().endsWith('.pdf') ? fileName : `${fileName}.pdf`
+  anchor.rel = 'noopener'
+  anchor.style.display = 'none'
+  document.body.appendChild(anchor)
   anchor.click()
+  anchor.remove()
   window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
 }
 
@@ -1532,7 +1559,16 @@ export async function downloadLecturePdf(lectureId: string): Promise<void> {
   if (USE_MOCK_DATA) {
     await delay(250)
     const job = mockJobs.find((item) => item.id === lectureId)
-    if (!job || job.status !== 'completed') throw new Error('Completed lecture PDF is unavailable')
+    if (!job) throw new Error('Lecture session not found.')
+    if (job.status === 'hitl_pause') {
+      throw new Error('Compiled PDF is not available yet — session is paused for HITL review before compilation.')
+    }
+    if (job.status === 'failed') {
+      throw new Error('Compiled PDF is unavailable because TeX compilation failed.')
+    }
+    if (job.status !== 'completed' || job.hasPdf === false) {
+      throw new Error('Compiled PDF is not available yet — wait for compilation to finish.')
+    }
     savePdf(createMockPdf(job.title), `${job.title}.pdf`)
     return
   }
@@ -1549,7 +1585,12 @@ export async function downloadLecturePdf(lectureId: string): Promise<void> {
     )
   }
   if (!response.ok) throw new Error(await parseErrorDetail(response, 'Unable to download lecture PDF'))
-  savePdf(await response.blob(), `${lectureId}.pdf`)
+  const blob = await response.blob()
+  if (blob.size === 0) {
+    throw new Error('Downloaded PDF artifact is empty.')
+  }
+  const fileName = extractPdfFilename(response.headers.get('Content-Disposition'), lectureId)
+  savePdf(blob, fileName)
 }
 
 export async function replaceLecture(lectureId: string, formData: FormData): Promise<UploadLectureResponse> {

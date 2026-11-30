@@ -334,9 +334,16 @@ class TestUploadPdfRetryAndCoursesEndpoints:
             assert completed["status"] == "completed"
             assert completed["has_pdf"] is True
 
-            pdf_resp = client.get(f"/api/v1/sessions/{session_id}/pdf")
+            pdf_resp = client.get(
+                f"/api/v1/sessions/{session_id}/pdf",
+                headers={"Origin": "http://localhost:3000"},
+            )
             assert pdf_resp.status_code == 200
             assert pdf_resp.headers["content-type"].startswith("application/pdf")
+            assert "Content-Disposition" in pdf_resp.headers
+            assert "Content-Disposition" in pdf_resp.headers.get(
+                "access-control-expose-headers", ""
+            )
             assert pdf_resp.content.startswith(b"%PDF-")
 
     def test_upload_validation_and_retry_replace_after_compile_error(self) -> None:
@@ -379,6 +386,10 @@ class TestUploadPdfRetryAndCoursesEndpoints:
             failed = portal.call(lambda: app.state.orchestrator.wait_for_session(session_id))
             assert failed.status.value == "failed"
             assert len(failed.compiler_errors) >= 1
+
+            missing_pdf = client.get(f"/api/v1/sessions/{session_id}/pdf")
+            assert missing_pdf.status_code == 404
+            assert "not available" in missing_pdf.json()["detail"].lower()
 
             # Retry fails again with same compile-error video, then replace succeeds.
             retry_resp = client.post(f"/api/v1/sessions/{session_id}/retry", json={})

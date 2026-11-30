@@ -75,7 +75,9 @@ class WebServerSettings(BaseSettings):
         default_factory=lambda: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     )
     cors_allow_headers: list[str] = Field(default_factory=lambda: ["*"])
-    cors_expose_headers: list[str] = Field(default_factory=lambda: ["X-Request-ID"])
+    cors_expose_headers: list[str] = Field(
+        default_factory=lambda: ["X-Request-ID", "Content-Disposition"]
+    )
 
     request_id_header: str = Field(
         default="X-Request-ID",

@@ -80,6 +80,17 @@ const CALLOUT_LABELS: Record<string, string> = {
   note: 'Note',
   claim: 'Claim',
   axiom: 'Axiom',
+  exercise: 'Exercise',
+  problem: 'Problem',
+  solution: 'Solution',
+  conjecture: 'Conjecture',
+  fact: 'Fact',
+  observation: 'Observation',
+  notation: 'Notation',
+  assumption: 'Assumption',
+  summary: 'Summary',
+  warning: 'Warning',
+  abstract: 'Abstract',
 }
 
 function calloutAccentClass(kind: string): string {
@@ -88,15 +99,26 @@ function calloutAccentClass(kind: string): string {
     case 'lemma':
     case 'proposition':
     case 'corollary':
+    case 'conjecture':
+    case 'fact':
       return 'border-l-primary bg-primary/5'
     case 'definition':
     case 'axiom':
+    case 'notation':
+    case 'assumption':
       return 'border-l-emerald-500 bg-emerald-500/5'
     case 'proof':
+    case 'solution':
       return 'border-l-zinc-500 bg-white/[0.02]'
     case 'remark':
     case 'note':
     case 'example':
+    case 'exercise':
+    case 'problem':
+    case 'observation':
+    case 'summary':
+    case 'warning':
+    case 'abstract':
       return 'border-l-amber-400 bg-amber-400/5'
     default:
       return 'border-l-border bg-secondary/30'
@@ -155,7 +177,7 @@ function renderBlockNodes(blocks: BlockNode[], keyPrefix: string) {
         )
       }
       case 'callout': {
-        const label = CALLOUT_LABELS[block.kind] ?? block.kind
+        const label = block.kindLabel ?? CALLOUT_LABELS[block.kind] ?? block.kind
         return (
           <div
             key={key}
@@ -166,8 +188,10 @@ function renderBlockNodes(blocks: BlockNode[], keyPrefix: string) {
           >
             <div className="mb-1.5 flex items-baseline gap-1.5 text-[13px] font-semibold text-zinc-100">
               <span>{label}</span>
-              {block.title && (
-                <span className="font-normal text-zinc-400">({block.title})</span>
+              {(block.titleNodes || block.title) && (
+                <span className="font-normal text-zinc-400">
+                  ({block.titleNodes ? renderInlineNodes(block.titleNodes, `${key}-title`) : block.title})
+                </span>
               )}
             </div>
             <div className="space-y-2">{renderBlockNodes(block.children, key)}</div>
@@ -199,8 +223,10 @@ export function LatexLivePreview({
 
   return (
     <div className={cn('px-6 py-5 font-[var(--font-tex)]', className)}>
-      {parsed.title && (
-        <h1 className="mb-4 text-xl font-semibold tracking-tight text-zinc-50">{parsed.title}</h1>
+      {(parsed.titleNodes || parsed.title) && (
+        <h1 className="mb-4 text-xl font-semibold tracking-tight text-zinc-50">
+          {parsed.titleNodes ? renderInlineNodes(parsed.titleNodes, 'doc-title') : parsed.title}
+        </h1>
       )}
       {parsed.blocks.length > 0 ? (
         <div>{renderBlockNodes(parsed.blocks, 'doc')}</div>
