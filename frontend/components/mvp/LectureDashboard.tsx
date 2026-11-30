@@ -43,6 +43,8 @@ export function LectureDashboard() {
     upload,
     retry,
     replace,
+    cancel,
+    remove,
   } = useLectures()
   const [courses, setCourses] = useState<Course[]>(DEFAULT_COURSES)
   const [activeCourse, setActiveCourse] = useState<string | null>(null)
@@ -359,6 +361,8 @@ export function LectureDashboard() {
                     course={courses.find((course) => course.id === lecture.courseId)}
                     onRetry={retry}
                     onReplace={replace}
+                    onCancel={cancel}
+                    onDelete={remove}
                     onDownload={downloadLecturePdf}
                     onActionError={setActionError}
                   />

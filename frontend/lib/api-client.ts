@@ -1694,6 +1694,67 @@ export async function retryLecture(lectureId: string): Promise<UploadLectureResp
   return { job: normalizeJobResponse(await response.json()) }
 }
 
+export async function cancelLecture(lectureId: string): Promise<UploadLectureResponse> {
+  if (USE_MOCK_DATA) {
+    await delay(300)
+    const previous = mockJobs.find((job) => job.id === lectureId)
+    if (!previous) throw new Error('Lecture not found')
+    if (TERMINAL_LECTURE_STATUSES.has(previous.status)) {
+      throw new Error(`Cannot cancel lecture in '${previous.status}' state`)
+    }
+    const now = new Date().toISOString()
+    const nextSteps = buildPipelineSteps({
+      status: 'failed',
+      conspectStatus: previous.conspectStatus,
+      executionTrace: previous.executionTrace,
+      pendingNodes: previous.pendingNodes,
+      previousSteps: previous.steps,
+      activeStepDetail: 'Cancelled by user',
+    })
+    const job: LectureJob = {
+      ...previous,
+      status: 'failed',
+      sessionStatus: 'failed',
+      isInterrupted: false,
+      pendingNodes: [],
+      hitlReason: null,
+      error: 'Session cancelled by user.',
+      updatedAt: now,
+      steps: nextSteps,
+      activityLog: appendActivityLog(previous.activityLog, {
+        timestamp: now,
+        kind: 'session_status',
+        stage: 'failed',
+        severity: 'warning',
+        message: 'Pipeline cancelled by user',
+      }),
+    }
+    mockJobs = mockJobs.map((item) => (item.id === lectureId ? job : item))
+    return { job }
+  }
+
+  const response = await fetch(`${API_BASE_URL}/sessions/${encodeURIComponent(lectureId)}/cancel`, {
+    method: 'POST',
+  })
+  if (!response.ok) throw new Error(await parseErrorDetail(response, 'Unable to cancel lecture pipeline'))
+  return { job: normalizeJobResponse(await response.json()) }
+}
+
+export async function deleteLecture(lectureId: string): Promise<void> {
+  if (USE_MOCK_DATA) {
+    await delay(250)
+    const exists = mockJobs.some((job) => job.id === lectureId)
+    if (!exists) throw new Error('Lecture not found')
+    mockJobs = mockJobs.filter((item) => item.id !== lectureId)
+    return
+  }
+
+  const response = await fetch(`${API_BASE_URL}/sessions/${encodeURIComponent(lectureId)}`, {
+    method: 'DELETE',
+  })
+  if (!response.ok) throw new Error(await parseErrorDetail(response, 'Unable to delete lecture'))
+}
+
 export interface SessionStreamHandlers {
   onOpen?: () => void
   onEvent: (event: StreamEventDto) => void

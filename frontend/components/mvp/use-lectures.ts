@@ -4,6 +4,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   TERMINAL_LECTURE_STATUSES,
   applyStreamEvent,
+  cancelLecture,
+  deleteLecture,
   getLectures,
   getSessionDetail,
   mapSessionDetailToLectureJob,
@@ -368,6 +370,44 @@ export function useLectures() {
     )
   }, [])
 
+  const cancel = useCallback(
+    async (id: string) => {
+      const { job } = await cancelLecture(id)
+      activeIdsRef.current.delete(id)
+      unsubscribeSession(id)
+      setLectures((current) =>
+        current.map((item) =>
+          item.id === id
+            ? {
+                ...job,
+                activityLog: job.activityLog.length > 0 ? job.activityLog : item.activityLog,
+              }
+            : item,
+        ),
+      )
+    },
+    [unsubscribeSession],
+  )
+
+  const remove = useCallback(
+    async (id: string) => {
+      const wasActive = activeIdsRef.current.has(id)
+      activeIdsRef.current.delete(id)
+      unsubscribeSession(id)
+      try {
+        await deleteLecture(id)
+      } catch (err) {
+        if (wasActive) {
+          activeIdsRef.current.add(id)
+          subscribeSession(id)
+        }
+        throw err
+      }
+      setLectures((current) => current.filter((item) => item.id !== id))
+    },
+    [subscribeSession, unsubscribeSession],
+  )
+
   return {
     lectures,
     loading,
@@ -383,5 +423,7 @@ export function useLectures() {
     retry,
     approve,
     replace,
+    cancel,
+    remove,
   }
 }

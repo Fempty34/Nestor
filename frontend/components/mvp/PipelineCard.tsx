@@ -15,10 +15,20 @@ import {
   PauseCircle,
   Play,
   RotateCw,
+  Square,
   Terminal,
+  Trash2,
 } from 'lucide-react'
 import { Button, buttonVariants } from '@/components/ui/button'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import { cn } from '@/lib/utils'
 import type {
   AgentActivitySeverity,
@@ -33,6 +43,8 @@ type Props = {
   course?: Course
   onRetry: (id: string) => Promise<void>
   onReplace: (id: string, file: File) => Promise<void>
+  onCancel: (id: string) => Promise<void>
+  onDelete: (id: string) => Promise<void>
   onDownload: (id: string) => Promise<void>
   onActionError?: (message: string) => void
 }
@@ -121,15 +133,28 @@ function formatLogTime(timestamp: string): string {
   })
 }
 
-export function PipelineCard({ lecture, course, onRetry, onReplace, onDownload, onActionError }: Props) {
+export function PipelineCard({
+  lecture,
+  course,
+  onRetry,
+  onReplace,
+  onCancel,
+  onDelete,
+  onDownload,
+  onActionError,
+}: Props) {
   const fileInput = useRef<HTMLInputElement>(null)
   const [open, setOpen] = useState(false)
   const [logOpen, setLogOpen] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [stopping, setStopping] = useState(false)
+  const [deleting, setDeleting] = useState(false)
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false)
   const [downloading, setDownloading] = useState(false)
   const [cardError, setCardError] = useState<string | null>(null)
 
   const isActive = ACTIVE_STATUSES.has(lecture.status)
+  const canStop = isActive || lecture.status === 'hitl_pause'
   const isLiveStreaming = isActive && lecture.status !== 'pending'
   const statusStyle = getStatusBadgeStyle(lecture.status)
   const compilerErrors = lecture.compilerErrors ?? []
@@ -186,6 +211,32 @@ export function PipelineCard({ lecture, course, onRetry, onReplace, onDownload, 
       reportError(err, `Could not download PDF for "${lecture.title}".`)
     } finally {
       setDownloading(false)
+    }
+  }
+
+  const handleStop = async () => {
+    setStopping(true)
+    setCardError(null)
+    try {
+      await onCancel(lecture.id)
+    } catch (err) {
+      reportError(err, `Could not stop "${lecture.title}".`)
+    } finally {
+      setStopping(false)
+    }
+  }
+
+  const handleDelete = async () => {
+    setDeleting(true)
+    setCardError(null)
+    try {
+      await onDelete(lecture.id)
+      setDeleteDialogOpen(false)
+    } catch (err) {
+      setDeleteDialogOpen(false)
+      reportError(err, `Could not delete "${lecture.title}".`)
+    } finally {
+      setDeleting(false)
     }
   }
 
@@ -281,7 +332,7 @@ export function PipelineCard({ lecture, course, onRetry, onReplace, onDownload, 
           <Button
             size="sm"
             variant={lecture.hasPdf === false ? 'outline' : 'default'}
-            disabled={downloading}
+            disabled={downloading || deleting}
             title={
               lecture.hasPdf === false
                 ? 'Compiled PDF is unavailable for this session'
@@ -301,6 +352,43 @@ export function PipelineCard({ lecture, course, onRetry, onReplace, onDownload, 
             Download PDF
           </Button>
         )}
+
+        {canStop && (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={stopping || deleting || busy}
+            title={`Stop pipeline for ${lecture.title}`}
+            aria-label={`Stop pipeline for ${lecture.title}`}
+            onClick={() => void handleStop()}
+            className="h-8 shrink-0 gap-1.5 border-destructive/30 text-xs text-red-200 hover:bg-destructive/15 hover:text-red-100"
+          >
+            {stopping ? (
+              <LoaderCircle className="size-3.5 animate-spin" />
+            ) : (
+              <Square className="size-3 fill-current" />
+            )}
+            Stop Pipeline
+          </Button>
+        )}
+
+        <Button
+          type="button"
+          size="icon-sm"
+          variant="ghost"
+          disabled={deleting || stopping}
+          title={`Delete ${lecture.title}`}
+          aria-label={`Delete ${lecture.title}`}
+          onClick={() => setDeleteDialogOpen(true)}
+          className="h-8 w-8 shrink-0 text-muted-foreground hover:bg-destructive/15 hover:text-red-300"
+        >
+          {deleting ? (
+            <LoaderCircle className="size-3.5 animate-spin" />
+          ) : (
+            <Trash2 className="size-3.5" />
+          )}
+        </Button>
       </div>
 
       {cardError && (
@@ -556,6 +644,43 @@ export function PipelineCard({ lecture, course, onRetry, onReplace, onDownload, 
           </p>
         </div>
       )}
+
+      <Dialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
+        <DialogContent showCloseButton={!deleting}>
+          <DialogHeader>
+            <DialogTitle>Delete lecture session?</DialogTitle>
+            <DialogDescription>
+              This will permanently remove <span className="font-medium text-foreground">{lecture.title}</span> and
+              all of its artifacts (uploaded video, LaTeX drafts, compiled PDF, and checkpoints) from the database.
+              {canStop && ' The active pipeline will also be stopped immediately.'} This action cannot be undone.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={deleting}
+              onClick={() => setDeleteDialogOpen(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={deleting}
+              onClick={() => void handleDelete()}
+              className="gap-1.5"
+            >
+              {deleting ? (
+                <LoaderCircle className="size-3.5 animate-spin" />
+              ) : (
+                <Trash2 className="size-3.5" />
+              )}
+              Delete Permanently
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </article>
   )
 }
