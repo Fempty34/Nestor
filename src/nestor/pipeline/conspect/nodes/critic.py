@@ -123,8 +123,7 @@ def _format_prior_critiques(prior_critiques: Sequence[CritiqueReport]) -> str:
         for issue in report.issues:
             loc = f"Line {issue.line}" if issue.line is not None else "Unlocated"
             lines.append(
-                f"  - [{issue.severity.value.upper()}] ({issue.category}, {loc}) "
-                f"{issue.description}"
+                f"  - [{str(issue.severity).upper()}] ({issue.category}, {loc}) {issue.description}"
             )
     return "\n".join(lines)
 

@@ -13,7 +13,7 @@ def main() -> None:
         create_app(settings),
         host=settings.host,
         port=settings.port,
-        log_level=settings.log_level.value.lower(),
+        log_level=str(settings.log_level).lower(),
     )
 
 

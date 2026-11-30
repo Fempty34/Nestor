@@ -207,7 +207,9 @@ function AmbiguousDtcFlagCard({
 
   const displayedBoard = stagedOverride?.board_content ?? section.board_content
   const displayedSpeech = stagedOverride?.lector_speech ?? section.lector_speech
-  const confidencePct = Math.round(section.confidence * 100)
+  const confidencePct = Number.isFinite(section.confidence)
+    ? Math.round(section.confidence * 100)
+    : 0
 
   const openEditor = () => {
     setBoardDraft(stagedOverride?.board_content ?? section.board_content)
@@ -457,7 +459,7 @@ export function HitlAnnotationsPanel({
                 ? 'Critic Overridden (Approved)'
                 : critique.accepted
                   ? 'Approved by Critic'
-                  : `Revision Requested (${critique.issues.length})`}
+                  : `Revision Requested (${critique.issues?.length ?? 0})`}
             </Badge>
           ) : (
             <span className="text-[11px] text-muted-foreground">No report yet</span>
@@ -498,7 +500,7 @@ export function HitlAnnotationsPanel({
           </div>
         )}
 
-        {critique && critique.issues.length > 0 ? (
+        {critique && (critique.issues?.length ?? 0) > 0 ? (
           <div className="space-y-2.5">
             {critique.issues.map((issue, idx) => (
               <CriticIssueCard
@@ -622,7 +624,7 @@ export function HitlAnnotationsPanel({
                     {new Date(record.timestamp).toLocaleString()}
                   </span>
                 </div>
-                {record.block_indices_overridden.length > 0 && (
+                {(record.block_indices_overridden?.length ?? 0) > 0 && (
                   <p className="mt-0.5 text-zinc-400">
                     Blocks modified: {record.block_indices_overridden.map((i) => `#${i}`).join(', ')}
                   </p>

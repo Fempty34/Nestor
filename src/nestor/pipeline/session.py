@@ -111,7 +111,7 @@ class InvalidStateTransitionError(SessionError):
         self.to_status = to_status
         super().__init__(
             f"Invalid lifecycle transition for session '{session_id}': "
-            f"{from_status.value} -> {to_status.value}."
+            f"{from_status!s} -> {to_status!s}."
         )
 
 

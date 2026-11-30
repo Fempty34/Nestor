@@ -95,7 +95,7 @@ def format_compiler_diagnostics(
         error_lines = [f"### Structured Compiler Errors ({len(errors)} total)"]
         for idx, err in enumerate(errors, start=1):
             loc = f"Line {err.line}" if err.line is not None else "Line unknown"
-            entry = f"{idx}. [{err.kind.value}] ({loc}) {err.message}"
+            entry = f"{idx}. [{err.kind!s}] ({loc}) {err.message}"
             if err.context:
                 entry += f" | Context: {err.context}"
             error_lines.append(entry)
