@@ -45,6 +45,7 @@ class WebSocketEventType(StrEnum):
 
     SESSION_STATUS = "session_status"
     AGENT_STATE = "agent_state"
+    STAGE_PROGRESS = "stage_progress"
     COMPILER_LOG = "compiler_log"
     DRAFT_LATEX_SNAPSHOT = "draft_latex_snapshot"
     LOG = "log"
@@ -105,12 +106,31 @@ class AgentStateEvent(BaseModel):
     node: str
     conspect_status: ConspectStatus | None = None
     draft_attempts: int | None = None
+    max_draft_attempts: int | None = None
     patch_attempts: int | None = None
+    max_patch_attempts: int | None = None
     critique_accepted: bool | None = None
     critique_summary: str | None = None
     critique_issues_count: int | None = None
+    step_progress: int | None = Field(default=None, ge=0, le=100)
+    progress_detail: str | None = None
     error_message: str | None = None
     execution_trace: list[str] = Field(default_factory=list)
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class StageProgressEvent(BaseModel):
+    """Granular intra-stage progress update (e.g. preprocessing batch k/N)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    type: Literal[WebSocketEventType.STAGE_PROGRESS] = WebSocketEventType.STAGE_PROGRESS
+    session_id: str
+    stage: str
+    step_progress: int = Field(ge=0, le=100)
+    detail: str | None = None
+    batch_index: int | None = Field(default=None, ge=1)
+    total_batches: int | None = Field(default=None, ge=1)
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
@@ -190,6 +210,7 @@ class WebSocketPongEvent(BaseModel):
 type StreamEvent = (
     SessionStatusEvent
     | AgentStateEvent
+    | StageProgressEvent
     | CompilerLogEvent
     | DraftLatexSnapshotEvent
     | WebSocketErrorEvent

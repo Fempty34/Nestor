@@ -6,10 +6,12 @@ and guaranteed cleanup of ephemeral media artifacts.
 """
 
 import asyncio
+import inspect
 import logging
 import shutil
 import tempfile
 import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -37,6 +39,29 @@ __all__ = [
     "PreprocessingTelemetry",
     "process_lecture",
 ]
+
+
+type PreprocessingProgressCallback = Callable[
+    [int, str | None, int | None, int | None], Awaitable[None] | None
+]
+
+
+async def _emit_progress(
+    callback: PreprocessingProgressCallback | None,
+    progress: int,
+    detail: str | None = None,
+    batch_index: int | None = None,
+    total_batches: int | None = None,
+) -> None:
+    """Invoke an optional preprocessing progress callback without failing the pipeline."""
+    if callback is None:
+        return
+    try:
+        result = callback(max(0, min(100, progress)), detail, batch_index, total_batches)
+        if inspect.isawaitable(result):
+            await result
+    except Exception:
+        logger.warning("Preprocessing progress callback failed", exc_info=True)
 
 
 class PreprocessingTelemetry(BaseModel):
@@ -110,6 +135,7 @@ class LecturePreprocessor:
         fps: float | None = None,
         batch_duration: float | None = None,
         multimodal_model: str | None = None,
+        on_progress: PreprocessingProgressCallback | None = None,
     ) -> PreprocessingResult:
         """Execute end-to-end preprocessing contour on the provided lecture video.
 
@@ -168,8 +194,10 @@ class LecturePreprocessor:
                 batch_duration if batch_duration is not None else self._batch_duration
             )
 
+            media_stages_done = 0
+
             async def _run_audio() -> AudioProcessingResult:
-                nonlocal audio_duration
+                nonlocal audio_duration, media_stages_done
                 t_start = time.perf_counter()
                 res = await audio_proc.process_lecture_audio(
                     video_file, audio_workdir, segment_duration=effective_batch_duration
@@ -180,10 +208,18 @@ class LecturePreprocessor:
                     audio_duration,
                     len(res.segments),
                 )
+                media_stages_done += 1
+                await _emit_progress(
+                    on_progress,
+                    12 if media_stages_done == 1 else 20,
+                    "Audio normalized; extracting video"
+                    if media_stages_done == 1
+                    else "Audio & video ready",
+                )
                 return res
 
             async def _run_video() -> VideoProcessingResult:
-                nonlocal video_duration
+                nonlocal video_duration, media_stages_done
                 t_start = time.perf_counter()
                 res = await video_proc.extract_frames(
                     video_file,
@@ -197,6 +233,14 @@ class LecturePreprocessor:
                     video_duration,
                     res.total_frames,
                     len(res.batches),
+                )
+                media_stages_done += 1
+                await _emit_progress(
+                    on_progress,
+                    12 if media_stages_done == 1 else 20,
+                    "Frames sampled; normalizing audio"
+                    if media_stages_done == 1
+                    else "Audio & video ready",
                 )
                 return res
 
@@ -247,6 +291,13 @@ class LecturePreprocessor:
                     len(frame_files),
                     audio_file is not None,
                 )
+                await _emit_progress(
+                    on_progress,
+                    round(20 + (batch_idx / num_windows) * 75),
+                    f"Extracting batch {batch_idx + 1}/{num_windows}",
+                    batch_idx + 1,
+                    num_windows,
+                )
 
                 batch_blocks = await extractor.extract_batch(
                     audio_path=audio_file,
@@ -262,6 +313,13 @@ class LecturePreprocessor:
                     batch_idx + 1,
                     num_windows,
                     len(batch_blocks),
+                )
+                await _emit_progress(
+                    on_progress,
+                    round(20 + ((batch_idx + 1) / num_windows) * 75),
+                    f"Batch {batch_idx + 1}/{num_windows} extracted",
+                    batch_idx + 1,
+                    num_windows,
                 )
 
                 for b_offset, block in enumerate(batch_blocks):

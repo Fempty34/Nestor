@@ -27,3 +27,16 @@ class PipelineEventObserver(Protocol):
     ) -> None:
         """Handle a single LangGraph node update emitted during streaming execution."""
         ...
+
+    async def on_stage_progress(
+        self,
+        session_id: str,
+        stage: str,
+        progress: int,
+        detail: str | None = None,
+        *,
+        batch_index: int | None = None,
+        total_batches: int | None = None,
+    ) -> None:
+        """Handle granular intra-stage progress updates (e.g. preprocessing batches)."""
+        ...

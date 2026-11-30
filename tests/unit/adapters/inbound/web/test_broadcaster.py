@@ -8,6 +8,7 @@ from nestor.adapters.inbound.web.schemas import (
     CompilerLogEvent,
     DraftLatexSnapshotEvent,
     SessionStatusEvent,
+    StageProgressEvent,
 )
 from nestor.adapters.outbound.compiler.fake import FakeTexCompiler
 from nestor.adapters.outbound.llm.fake import FakeLlmClient
@@ -250,3 +251,43 @@ class TestOrchestratorObserverIsolation:
             assert any(isinstance(ev, SessionStatusEvent) for ev in buffered)
             assert any(isinstance(ev, DraftLatexSnapshotEvent) for ev in buffered)
             assert any(isinstance(ev, CompilerLogEvent) for ev in buffered)
+
+    @pytest.mark.asyncio
+    async def test_stage_progress_and_node_step_progress_events(self) -> None:
+        """Broadcaster emits StageProgressEvent and computes step_progress on AgentStateEvent."""
+        broadcaster = EventBroadcaster()
+
+        await broadcaster.on_stage_progress(
+            "sess-prog",
+            "preprocessing",
+            58,
+            "Batch 2/4 extracted",
+            batch_index=2,
+            total_batches=4,
+        )
+        await broadcaster.on_graph_node_update(
+            "sess-prog",
+            "thread-prog",
+            "patching",
+            {
+                "status": ConspectStatus.PATCHING,
+                "patch_attempts": 2,
+                "max_patch_attempts": 3,
+                "execution_trace": ["drafting", "critic", "compiler", "patching"],
+            },
+        )
+
+        async with broadcaster.subscribe("sess-prog", replay=True) as (buffered, _):
+            assert len(buffered) == 2
+            stage_ev, agent_ev = buffered
+            assert isinstance(stage_ev, StageProgressEvent)
+            assert stage_ev.stage == "preprocessing"
+            assert stage_ev.step_progress == 58
+            assert stage_ev.batch_index == 2
+            assert stage_ev.total_batches == 4
+            assert stage_ev.detail == "Batch 2/4 extracted"
+
+            assert isinstance(agent_ev, AgentStateEvent)
+            assert agent_ev.step_progress == 60
+            assert agent_ev.progress_detail == "Patch 2/3"
+            assert agent_ev.max_patch_attempts == 3
