@@ -14,6 +14,7 @@ from psycopg_pool import AsyncConnectionPool
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from nestor.adapters.inbound.web.broadcaster import EventBroadcaster
+from nestor.adapters.inbound.web.env_service import EnvService
 from nestor.adapters.inbound.web.logging import (
     RingBufferLogHandler,
     configure_logging,
@@ -23,6 +24,7 @@ from nestor.adapters.inbound.web.logging import (
 from nestor.adapters.inbound.web.middleware import register_middlewares
 from nestor.adapters.inbound.web.routes import (
     admin_config_router,
+    admin_env_router,
     admin_logs_router,
     admin_stats_router,
     config_router,
@@ -132,6 +134,7 @@ def create_app(
     runtime_config_store: RuntimeConfigStore | None = None,
     analytics_repository: AnalyticsRepository | None = None,
     log_buffer: RingBufferLogHandler | None = None,
+    env_service: EnvService | None = None,
 ) -> FastAPI:
     """Create and configure a FastAPI application instance.
 
@@ -231,6 +234,7 @@ def create_app(
     app.state.course_repository = resolved_course_repo
     app.state.analytics_repository = resolved_analytics_repo
     app.state.runtime_config_store = resolved_runtime_config_store
+    app.state.env_service = env_service or EnvService()
     app.state.db_engine = db_engine
     app.state.pg_checkpointer = None
     app.state.pg_checkpointer_pool = pg_checkpointer_pool
@@ -246,6 +250,7 @@ def create_app(
 
     api_v1_router = APIRouter(prefix="/api/v1")
     api_v1_router.include_router(admin_config_router)
+    api_v1_router.include_router(admin_env_router)
     api_v1_router.include_router(admin_logs_router)
     api_v1_router.include_router(admin_stats_router)
     api_v1_router.include_router(config_router)

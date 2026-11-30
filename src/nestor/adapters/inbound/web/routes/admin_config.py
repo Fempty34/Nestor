@@ -4,13 +4,13 @@ import json
 import logging
 import os
 from typing import Annotated, Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from fastapi import APIRouter, Depends, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 
 from nestor.adapters.inbound.web.auth import require_admin_access
 from nestor.adapters.inbound.web.logging import set_nestor_log_level
+from nestor.adapters.inbound.web.masking import mask_database_url, mask_secret
 from nestor.adapters.inbound.web.settings import WebServerSettings
 from nestor.adapters.outbound.storage.runtime_config_store import RuntimeConfigStore
 from nestor.core.config.runtime import (
@@ -26,58 +26,6 @@ router = APIRouter(
     tags=["admin"],
     dependencies=[Depends(require_admin_access)],
 )
-
-_SENSITIVE_QUERY_KEYS: frozenset[str] = frozenset(
-    {"password", "pass", "pwd", "secret", "token", "api_key", "apikey"}
-)
-
-
-def mask_secret(value: str | None) -> str | None:
-    """Mask an API key or shared token while preserving minimal non-sensitive context."""
-    if value is None:
-        return None
-    cleaned = value.strip()
-    if not cleaned:
-        return None
-    if len(cleaned) <= 8:
-        return "********"
-    return f"{cleaned[:4]}***{cleaned[-4:]}"
-
-
-def mask_database_url(url: str | None) -> str | None:
-    """Mask credentials inside a database DSN while keeping scheme, host, and db name."""
-    if url is None:
-        return None
-    cleaned = url.strip()
-    if not cleaned:
-        return None
-
-    try:
-        parsed = urlsplit(cleaned)
-    except ValueError:
-        return mask_secret(cleaned)
-
-    if not parsed.scheme or not parsed.netloc:
-        return mask_secret(cleaned)
-
-    netloc = parsed.netloc
-    if parsed.password is not None:
-        userinfo = f"{parsed.username}:***" if parsed.username is not None else "***"
-        host = parsed.hostname or ""
-        if ":" in host and not host.startswith("["):
-            host = f"[{host}]"
-        hostport = f"{host}:{parsed.port}" if parsed.port is not None else host
-        netloc = f"{userinfo}@{hostport}"
-
-    query = parsed.query
-    if query:
-        masked_params = [
-            (key, "***" if key.lower() in _SENSITIVE_QUERY_KEYS else val)
-            for key, val in parse_qsl(query, keep_blank_values=True)
-        ]
-        query = urlencode(masked_params)
-
-    return urlunsplit((parsed.scheme, netloc, parsed.path, query, parsed.fragment))
 
 
 class MaskedSecretsSnapshot(BaseModel):
