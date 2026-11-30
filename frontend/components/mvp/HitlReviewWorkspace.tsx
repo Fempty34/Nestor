@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Link from 'next/link'
+import { useRouter } from 'next/navigation'
 import {
   ArrowLeft,
   Check,
@@ -16,17 +17,29 @@ import {
   RotateCcw,
   Save,
   ShieldAlert,
+  Square,
+  Trash2,
   XCircle,
 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button, buttonVariants } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import { HitlAnnotationsPanel } from '@/components/mvp/HitlAnnotationsPanel'
 import { LatexLivePreview } from '@/components/mvp/LatexLivePreview'
 import { LatexSourceEditor, type HighlightedLine } from '@/components/mvp/LatexSourceEditor'
 import {
   USE_MOCK_DATA,
   applyStreamEvent,
+  cancelLecture,
   createMockPdfBlobUrl,
+  deleteLecture,
   downloadLecturePdf,
   getLectureSession,
   saveHitlDraft,
@@ -70,6 +83,7 @@ function statusBadgeClass(status: LectureStatus): string {
 }
 
 export function HitlReviewWorkspace({ lectureId }: { lectureId: string }) {
+  const router = useRouter()
   const [lecture, setLecture] = useState<LectureJob | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -88,6 +102,9 @@ export function HitlReviewWorkspace({ lectureId }: { lectureId: string }) {
 
   const [submitting, setSubmitting] = useState(false)
   const [savingDraft, setSavingDraft] = useState(false)
+  const [stopping, setStopping] = useState(false)
+  const [deleting, setDeleting] = useState(false)
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false)
   const [downloadingPdf, setDownloadingPdf] = useState(false)
   const [mockPdfUrl, setMockPdfUrl] = useState<string | null>(null)
   const [pdfLoadError, setPdfLoadError] = useState(false)
@@ -362,6 +379,47 @@ export function HitlReviewWorkspace({ lectureId }: { lectureId: string }) {
     }
   }
 
+  const canStop = Boolean(lecture && !isTerminal)
+
+  const handleStopPipeline = async () => {
+    if (!lecture || isTerminal) return
+    setStopping(true)
+    setActionError(null)
+    setActionNotice(null)
+    try {
+      const { job } = await cancelLecture(lecture.id)
+      setLecture((prev) =>
+        prev
+          ? {
+              ...job,
+              activityLog: job.activityLog.length > 0 ? job.activityLog : prev.activityLog,
+            }
+          : job,
+      )
+      setActionNotice('Pipeline stopped by user.')
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Failed to stop pipeline.')
+    } finally {
+      setStopping(false)
+    }
+  }
+
+  const handleDeleteSession = async () => {
+    if (!lecture) return
+    setDeleting(true)
+    setActionError(null)
+    try {
+      await deleteLecture(lecture.id)
+      setDeleteDialogOpen(false)
+      router.push('/')
+      router.refresh()
+    } catch (err) {
+      setDeleteDialogOpen(false)
+      setActionError(err instanceof Error ? err.message : 'Failed to delete session.')
+      setDeleting(false)
+    }
+  }
+
   useEffect(() => {
     setPdfLoadError(false)
   }, [resolvedPdfUrl, previewMode])
@@ -466,7 +524,7 @@ export function HitlReviewWorkspace({ lectureId }: { lectureId: string }) {
                   type="button"
                   size="sm"
                   variant="outline"
-                  disabled={savingDraft || submitting}
+                  disabled={savingDraft || submitting || stopping || deleting}
                   onClick={() => void handleSaveDraft()}
                   className="h-8 gap-1.5 text-xs"
                 >
@@ -481,7 +539,7 @@ export function HitlReviewWorkspace({ lectureId }: { lectureId: string }) {
                   type="button"
                   size="sm"
                   variant="destructive"
-                  disabled={submitting || savingDraft}
+                  disabled={submitting || savingDraft || stopping || deleting}
                   onClick={() => void handleReject()}
                   className="h-8 gap-1.5 text-xs"
                 >
@@ -491,7 +549,7 @@ export function HitlReviewWorkspace({ lectureId }: { lectureId: string }) {
                 <Button
                   type="button"
                   size="sm"
-                  disabled={submitting || savingDraft}
+                  disabled={submitting || savingDraft || stopping || deleting}
                   onClick={() => void handleApproveAndResume()}
                   className="h-8 gap-1.5 text-xs"
                 >
@@ -504,6 +562,41 @@ export function HitlReviewWorkspace({ lectureId }: { lectureId: string }) {
                 </Button>
               </>
             )}
+
+            {canStop && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={stopping || deleting || submitting || savingDraft}
+                onClick={() => void handleStopPipeline()}
+                className="h-8 gap-1.5 border-destructive/30 text-xs text-red-200 hover:bg-destructive/15 hover:text-red-100"
+              >
+                {stopping ? (
+                  <LoaderCircle className="size-3.5 animate-spin" />
+                ) : (
+                  <Square className="size-3 fill-current" />
+                )}
+                Stop Pipeline
+              </Button>
+            )}
+
+            <Button
+              type="button"
+              size="icon-sm"
+              variant="ghost"
+              disabled={deleting || stopping}
+              title={`Delete ${lecture.title}`}
+              aria-label={`Delete ${lecture.title}`}
+              onClick={() => setDeleteDialogOpen(true)}
+              className="h-8 w-8 text-muted-foreground hover:bg-destructive/15 hover:text-red-300"
+            >
+              {deleting ? (
+                <LoaderCircle className="size-3.5 animate-spin" />
+              ) : (
+                <Trash2 className="size-3.5" />
+              )}
+            </Button>
           </div>
         </div>
       </header>
@@ -831,6 +924,43 @@ export function HitlReviewWorkspace({ lectureId }: { lectureId: string }) {
           </aside>
         </section>
       </main>
+
+      <Dialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
+        <DialogContent showCloseButton={!deleting}>
+          <DialogHeader>
+            <DialogTitle>Delete lecture session?</DialogTitle>
+            <DialogDescription>
+              This will permanently remove <span className="font-medium text-foreground">{lecture.title}</span> and
+              all of its artifacts (uploaded video, LaTeX drafts, compiled PDF, and checkpoints) from the database.
+              {canStop && ' The active pipeline will also be stopped immediately.'} This action cannot be undone.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={deleting}
+              onClick={() => setDeleteDialogOpen(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={deleting}
+              onClick={() => void handleDeleteSession()}
+              className="gap-1.5"
+            >
+              {deleting ? (
+                <LoaderCircle className="size-3.5 animate-spin" />
+              ) : (
+                <Trash2 className="size-3.5" />
+              )}
+              Delete Permanently
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }
