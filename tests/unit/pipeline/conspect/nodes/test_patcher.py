@@ -64,6 +64,10 @@ class TestPatcherPromptsAndDiagnostics:
         assert "Russian" in prompt
         assert "Tectonic" in prompt
         assert "Preserve all verified mathematical theorems" in prompt
+        assert "Missing $ inserted" in prompt
+        assert "bare subscripts (`_`)" in prompt
+        assert r"\frac" in prompt
+        assert r"\lambda" in prompt
         assert "inputenc" in prompt
         assert "fontenc" in prompt
         assert "Do NOT wrap the output in Markdown code fences" in prompt

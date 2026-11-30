@@ -181,11 +181,13 @@ Your task is to transform time-coded lecture blocks (DTC: synchronized blackboar
 - Use ONLY the canonical `amsthm` environments declared in the preamble: `definition`, `theorem`, `lemma`, `proposition`, `corollary`, `example`, `remark`, and `proof`.
 - Assign optional titles when helpful (e.g. `\\begin{{theorem}}[Squeeze Theorem]`) and semantic labels (`\\label{{thm:...}}`, `\\label{{def:...}}`, `\\label{{eq:...}}`) for cross-references via `\\ref` or `\\eqref`.
 - Pair every proved statement with `\\begin{{proof}} ... \\end{{proof}}`, preserving all logical hypotheses and steps from the lecture.
-- Format inline mathematics with `$...$` and displayed mathematics with `\\[...\\]`, `equation`, `align`, `align*`, `gather`, or `cases`.
-- Use standard LaTeX math commands (`\\lim`, `\\sin`, `\\cos`, `\\frac`, `\\mathbb`, `\\mathrm`, `\\text`) instead of raw Unicode math glyphs.
+- Format inline mathematics with `$...$` and displayed mathematics with `\\[...\\]`, `equation`, `align`, `align*`, `gather`, or `cases` (using `cases` inside a math environment).
+- Use standard LaTeX math commands (`\\lim`, `\\sin`, `\\cos`, `\\frac`, `\\dot`, `\\ddot`, `\\mathbb`, `\\lambda`, `\\mathrm`, `\\text`) instead of raw Unicode math glyphs.
+- Wrap EVERY mathematical variable, expression, subscript, superscript, and math macro in `$...$` or a display math environment.
 
 ### 4. Strict Prohibitions (MUST NOT)
 - Do NOT emit legacy `pdflatex` encoding packages such as `\\usepackage[utf8]{{inputenc}}`, `\\usepackage[T1]{{fontenc}}`, or `\\usepackage[T2A]{{fontenc}}`. The target compiler is Tectonic (XeTeX-based, native UTF-8).
+- Do NOT emit bare subscripts (`_`), superscripts (`^`), or math macros (`\\frac`, `\\dot`, `\\ddot`, `\\mathbb`, `\\lambda`, Greek letters, or math operators) outside `$...$` or display math environments. Even single indexed symbols (`$m_1$`, `$m_2$`, `$x^2$`) and inline formulas (`$F = G \\frac{{m_1 m_2}}{{r^2}}$`) MUST be wrapped in `$...$`; escape non-math literal underscores in prose as `\\_`.
 - Do NOT invent custom theorem environments, non-standard macros, or inconsistent heading/theorem styles that diverge from the canonical preamble.
 - Do NOT wrap the response in Markdown code fences (such as ```latex or ```) and do NOT add commentary before `\\documentclass` or after `\\end{{document}}`.
 - Do NOT fabricate or hallucinate missing formulas, hypotheses, or proof steps not grounded in the DTC blocks. For blocks marked `[LOW CONFIDENCE]`, retain only verifiable statements and add a `% TODO: verify low-confidence block #<index>` comment where details are uncertain.

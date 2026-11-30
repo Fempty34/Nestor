@@ -20,6 +20,7 @@ from nestor.pipeline.conspect.nodes.critic import (
     build_critic_system_prompt,
     build_critic_user_prompt,
     create_critic_node,
+    detect_unwrapped_math_issues,
     format_numbered_latex,
     normalize_critique_report,
 )
@@ -236,6 +237,29 @@ class TestNormalizeCritiqueReport:
         assert normalized.issues[1].line == 2
         assert normalized.issues[1].end_line == 3
         assert normalized.issues[1].excerpt is None
+
+    def test_detects_unwrapped_math_tokens_in_prose_and_forces_rejection(self) -> None:
+        """Verify bare subscripts, superscripts, and math macros in prose are flagged as ERROR."""
+        tex = (
+            "\\documentclass[11pt,a4paper]{article}\n"
+            "\\begin{document}\n"
+            "Consider masses m_1 and m_2 with x^2 and \\lambda > 0.\n"
+            "Force F = G \\frac{m_1 m_2}{r^2} with \\dot{x} and \\mathbb{R}.\n"
+            "Valid inline $m_1 + m_2 = \\frac{1}{2}$ and escaped\\_name in prose.\n"
+            "\\begin{equation}\\label{eq:m_1}\n"
+            "\\ddot{x} + \\lambda x = 0\n"
+            "\\end{equation}\n"
+            "\\end{document}\n"
+        )
+        issues = detect_unwrapped_math_issues(tex)
+        assert [issue.line for issue in issues] == [3, 4]
+        assert all(issue.severity == CritiqueSeverity.ERROR for issue in issues)
+        assert all(issue.category == "notation" for issue in issues)
+
+        clean_llm_report = CritiqueReport(accepted=True, summary="Looks good.", issues=[])
+        normalized = normalize_critique_report(clean_llm_report, tex)
+        assert normalized.accepted is False
+        assert len(normalized.issues) == 2
 
 
 class TestCriticNodeWithFakeLlmClient:

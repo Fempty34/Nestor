@@ -16,8 +16,9 @@ _TEX_ERROR_HEADER_RE: Final[re.Pattern[str]] = re.compile(r"^!\s+(.+)$")
 _TEX_LINE_INDICATOR_RE: Final[re.Pattern[str]] = re.compile(r"^l\.(\d+)\s*(.*)$")
 
 # Matches Tectonic modern diagnostic line: "error: input.tex:14: message" or "error: message"
+# Supports optional Windows drive letters (e.g. C:\path\input.tex:14: message).
 _TECTONIC_ERROR_RE: Final[re.Pattern[str]] = re.compile(
-    r"^error(?::\s*(?:(?P<file>[^:\n\r]+):(?P<line>\d+):)?\s*(?P<msg>.+))?$",
+    r"^error(?::\s*(?:(?P<file>(?:[A-Za-z]:)?[^:\n\r]+):(?P<line>\d+):)?\s*(?P<msg>.+))?$",
     re.IGNORECASE,
 )
 
@@ -37,7 +38,18 @@ def _classify_error(message: str) -> LatexErrorKind:
     lowered = message.lower()
     if "undefined control sequence" in lowered:
         return LatexErrorKind.UNDEFINED_CONTROL_SEQUENCE
-    if "missing $" in lowered or "missing }" in lowered or "missing delimiter" in lowered:
+    if (
+        "missing $" in lowered
+        or "forgotten $" in lowered
+        or "missing }" in lowered
+        or "missing {" in lowered
+        or "missing delimiter" in lowered
+        or "display math should end with $$" in lowered
+        or "bad math environment delimiter" in lowered
+        or "extra \\right" in lowered
+        or "missing \\right" in lowered
+        or "missing \\left" in lowered
+    ):
         return LatexErrorKind.MISSING_DELIMITER
     if "not found" in lowered and ("file " in lowered or "package" in lowered):
         return LatexErrorKind.PACKAGE_NOT_FOUND
@@ -132,12 +144,33 @@ def parse_latex_log(log_content: str) -> list[LatexError]:
             if msg and not is_summary:
                 line_str = tectonic_match.group("line")
                 line_num = int(line_str) if line_str else None
+                context_snippet = None
+                lookahead = i + 1
+                while lookahead < total_lines and lookahead <= i + 4:
+                    next_stripped = lines[lookahead].strip()
+                    if not next_stripped:
+                        lookahead += 1
+                        continue
+                    if _TEX_ERROR_HEADER_RE.match(next_stripped) or _TECTONIC_ERROR_RE.match(
+                        next_stripped
+                    ):
+                        break
+                    loc_match = _TEX_LINE_INDICATOR_RE.match(next_stripped)
+                    if loc_match:
+                        if line_num is None:
+                            line_num = int(loc_match.group(1))
+                        loc_ctx = loc_match.group(2).strip()
+                        if loc_ctx:
+                            context_snippet = loc_ctx
+                        break
+                    lookahead += 1
+
                 errors.append(
                     LatexError(
                         message=msg,
                         line=line_num,
                         kind=_classify_error(msg),
-                        context=None,
+                        context=context_snippet,
                     )
                 )
 
