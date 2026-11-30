@@ -3,12 +3,11 @@
 from dataclasses import dataclass
 
 from nestor.ports.compiler import (
+    MINIMAL_VALID_PDF_BYTES,
     CompilationResult,
     LatexError,
     LatexErrorKind,
 )
-
-MINIMAL_VALID_PDF_BYTES = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<<>>\n%%EOF"
 
 
 @dataclass(frozen=True)

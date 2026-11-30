@@ -255,6 +255,11 @@ class PipelineOrchestrator:
         """Return count of currently running background orchestration tasks."""
         return sum(1 for task in self._tasks.values() if not task.done())
 
+    @property
+    def tex_compiler(self) -> TexCompiler | None:
+        """Return configured TeX compiler adapter, if any."""
+        return self._tex_compiler
+
     async def dispatch(
         self,
         video_path: Path | str,

@@ -1,6 +1,7 @@
 """Runtime orchestrator factory and local demo pipeline adapters for the web server."""
 
 import asyncio
+import logging
 import shutil
 from collections.abc import Sequence
 from pathlib import Path
@@ -42,6 +43,7 @@ DEFAULT_COURSES: tuple[CourseItem, ...] = (
 )
 
 _COURSE_NAME_BY_ID: dict[str, str] = {course.id: course.name for course in DEFAULT_COURSES}
+logger = logging.getLogger(__name__)
 
 
 def resolve_course_name(course_id: str) -> str:
@@ -386,7 +388,23 @@ def _resolve_demo_compiler(settings: WebServerSettings) -> TexCompiler:
         config = TectonicConfig.from_env()
         if shutil.which(config.binary_path) or Path(config.binary_path).is_file():
             return TectonicCompiler(config=config)
+        logger.warning(
+            "Tectonic compiler binary '%s' is unavailable; falling back to _DemoTexCompiler.",
+            config.binary_path,
+        )
     return _DemoTexCompiler(settings.demo_stage_delay_seconds)
+
+
+def resolve_compiler_mode(orchestrator: PipelineOrchestrator) -> str:
+    """Return a diagnostic label describing the active TeX compiler mode."""
+    compiler = orchestrator.tex_compiler
+    if isinstance(compiler, TectonicCompiler):
+        return "tectonic"
+    if isinstance(compiler, FakeTexCompiler):
+        return "demo_stub"
+    if compiler is None:
+        return "stub"
+    return "custom"
 
 
 def build_orchestrator_for_settings(

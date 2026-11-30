@@ -1,5 +1,6 @@
 """Unit tests for /health endpoint, baseline middlewares, and architectural isolation."""
 
+import logging
 import subprocess
 import sys
 import tomllib
@@ -7,6 +8,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 import nestor
@@ -16,6 +18,7 @@ from nestor.adapters.inbound.web import Environment, WebServerSettings, create_a
 def _make_test_client(**overrides: object) -> TestClient:
     """Create a TestClient backed by an isolated test WebServerSettings."""
     settings = WebServerSettings(
+        _env_file=None,  # type: ignore[call-arg]
         environment=Environment.TEST,
         cors_allow_origins=["https://ui.nestor.local"],
         **overrides,  # type: ignore[arg-type]
@@ -38,6 +41,7 @@ class TestHealthEndpoint:
         assert payload["service"] == "Nestor API"
         assert payload["version"] == nestor.__version__
         assert payload["environment"] == "test"
+        assert payload["compiler_mode"] == "stub"
 
         parsed_ts = datetime.fromisoformat(payload["timestamp"])
         assert parsed_ts.tzinfo is not None
@@ -55,6 +59,27 @@ class TestHealthEndpoint:
         assert response.status_code == 200
         assert response.headers["X-Request-ID"] == custom_id
         assert response.json()["request_id"] == custom_id
+
+    def test_tectonic_unavailable_logs_warning_and_exposes_demo_stub(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Verify falling back from unavailable Tectonic logs a warning and reports demo_stub."""
+        monkeypatch.setattr("nestor.adapters.inbound.web.runtime.shutil.which", lambda _: None)
+        monkeypatch.setenv("NESTOR_TECTONIC_BINARY_PATH", "nonexistent-tectonic-binary")
+
+        with (
+            caplog.at_level(logging.WARNING, logger="nestor.adapters.inbound.web.runtime"),
+            _make_test_client(pipeline_mode="demo", use_real_tectonic=True) as client,
+        ):
+            response = client.get("/health")
+
+        assert response.status_code == 200
+        assert response.json()["compiler_mode"] == "demo_stub"
+        assert any(
+            "falling back to _DemoTexCompiler" in record.message for record in caplog.records
+        )
 
     def test_health_replaces_unsafe_request_id(self) -> None:
         """Verify malformed or oversized X-Request-ID is replaced with a fresh UUID4."""

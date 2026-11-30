@@ -662,7 +662,7 @@ class TestCompileTexNode:
             }
         )
         assert ok_update["status"] == ConspectStatus.COMPLETED
-        assert ok_update["pdf_bytes"] == b"%PDF-1.4\n%%EOF"
+        assert ok_update["pdf_bytes"] == MINIMAL_VALID_PDF_BYTES
 
 
 class TestConspectGraphInterrupts:
